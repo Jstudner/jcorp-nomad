@@ -65,6 +65,14 @@
         .step-pc { display: none; }
         body.is-pc .step-pc { display: list-item; }
         body.is-pc .step-mobile { display: none; }
+        /* macos specific, the captive sign in window has no "use without internet" variation, so they get a button that changes the cancel into a 'done' button which then releases the hotspot */
+        .step-mac, .mac-only { display: none; }
+        body.is-mac .step-mac { display: list-item; }
+        body.is-mac .step-pc { display: none; }
+        body.is-mac .mac-only { display: flex; }
+        body.is-mac #goToMenuButton { display: none !important; }
+        #macStatus { margin: 12px 0 0; }
+        #macStatus:empty { display: none; }
         .copy-row {
             display: flex;
             justify-content: center;
@@ -137,8 +145,17 @@
                 <li class="step-mobile">Select "Use Without Internet".</li>
                 <li class="step-mobile">Paste the link into your browser.</li>
                 <li class="step-pc">Open the link in a new browser tab.</li>
+                <li class="step-mac" id="macStepUse">Click "Use Nomad on this Mac" below.</li>
+                <li class="step-mac">Click "Done" at the top of this window.</li>
+                <li class="step-mac">Paste the link into your browser.</li>
             </ol>
         </div>
+
+        <!-- Macs only, see NomadCaptive.h in the firmware -->
+        <div class="buttons mac-only" id="macUseButtonRow">
+            <button type="button" class="btn btn-primary" id="macUseButton">Use Nomad on this Mac</button>
+        </div>
+        <p id="macStatus" role="status"></p>
 
         <!-- shown on wide screens only -->
         <div class="buttons" id="goToMenuButton">
@@ -183,6 +200,37 @@
         }
 
         adjustForDevice();
+
+        // a mac not an ipad, and ipad os also says "Macintosh", but has a touch screen
+        const isMac = /Macintosh/.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1);
+        if (isMac) {
+            document.body.classList.add('is-mac');
+            const macUseButton = document.getElementById('macUseButton');
+            const macStatus = document.getElementById('macStatus');
+            const released = /[?&]released=1(&|$)/.test(location.search);
+            if (released) {
+                instructionHeader.textContent = 'This Mac is set';
+                instructionText.textContent = 'This Mac will stay on Nomad\'s Wi-Fi. There is no internet on it.';
+                document.getElementById('macStepUse').style.display = 'none';
+                macUseButton.parentNode.style.display = 'none';
+            } else {
+                instructionHeader.textContent = 'Connect to Nomad';
+            }
+            macUseButton.addEventListener('click', () => {
+                macUseButton.disabled = true;
+                macStatus.textContent = 'One moment...';
+                fetch('/captive/release', { method: 'POST', cache: 'no-store' })
+                    .then(r => {
+                        if (!r.ok) throw new Error('HTTP ' + r.status);
+                        // a fresh page load is when the window checks again and offers 'Done', not /hotspot-detect.html
+                        location.replace('/appleindex.html?released=1');
+                    })
+                    .catch(() => {
+                        macUseButton.disabled = false;
+                        macStatus.textContent = "Nomad didn't answer. Try again, or leave and rejoin Nomad's Wi-Fi.";
+                    });
+            });
+        }
     })();
     </script>
 </body>
