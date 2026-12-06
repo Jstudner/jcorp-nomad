@@ -130,7 +130,7 @@ There's also an [ESP32-P4 branch](https://github.com/Jstudner/jcorp-nomad/tree/e
   [Amazon Link](https://amzn.to/44tM1c4)
 
 - **SD-Card Extender (optional, Ideal for the 3DP case)**
-  [Amazon Link](https://amzn.to/45IWIJz)
+  [Amazon Link](https://link.amazon/B0dsiqJRe)
 
 - **A USB port to plug it into** (a computer or similar to flash it from)
 - **Optional:** 3D-printed enclosure (STL files included)
