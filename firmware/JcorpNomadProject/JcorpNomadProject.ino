@@ -30,6 +30,7 @@
 #endif
 #include "NomadDNS.h"
 #include "NomadGuardWeb.h" // path rules for every request: /config, the interface, guest writes
+#include "NomadCaptive.h"  // a Mac's sign-in window gets "Done" once it asks (POST /captive/release)
 #include "NomadReadAhead.h" // aligned card reads for media fills (off unless switched on)
 #include <ESPmDNS.h>
 #include <ArduinoJson.h>
@@ -5343,13 +5344,12 @@ void apAdvertiseDns() {
                 eOpt == ESP_OK ? "ok" : esp_err_to_name(eOpt),
                 eGet == ESP_OK ? "ok" : esp_err_to_name(eGet), back);
 
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 2)
-  // RFC 8910: hand the portal URL over DHCP as well (option 114). iOS 14+, Android 11+
-  // and Windows use it to open the sign-in sheet straight at us.
-  g_captivePortalUri = WiFi.AP.enableDhcpCaptivePortal();
-  Serial.printf("[DNS] DHCP option 114 (captive portal URI) %s\n",
-                g_captivePortalUri ? "advertised" : "not set");
-#endif
+  // no DHCP option 114 (RFC 8910)! it has to name a captive portal API that answers
+  // application/captive+json, over HTTPS for apple, and the core's
+  // WiFi.AP.enableDhcpCaptivePortal() names http://<our address>, which sends the HTML
+  // landing page. a client that trusts it gets a status it can't read so thhen probe
+  // hostnames (NomadDNS.cpp) open the sign in window on every os without it
+  g_captivePortalUri = false;
 }
 
 // WiFi Mode (join an existing network).
@@ -5494,6 +5494,7 @@ void startNetwork() {
 #endif
     webLogf("success", "WiFi Access Point started successfully - IP: %s", WiFi.softAPIP().toString().c_str());
     apAdvertiseDns();                    // without this no client ever asks us to resolve anything
+    nomadCaptiveInstall();               // a station that leaves loses its sign in release
     nomadDnsSetCatchAll(settings.dnsCatchAll);
     // At start-up the hotspot is up about 2 s before the web server is. A phone that joins in
     // between would get its portal check answered by name, then be refused on port 80 and
@@ -7000,8 +7001,23 @@ Serial.println("SD Card initialized successfully!");
     // Captive triggers for Apple & Android devices. no-cache: a cached copy
     // of the portal page is how phones keep showing a stale landing screen
     server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (nomadCaptiveSendAppleSuccess(request)) return;   // a Mac that chose to use Nomad
         Serial.println("Apple captive portal request detected, serving appleindex.html");
         nomadSendCardFile(request, "/appleindex.html", "text/html", "no-cache");
+    });
+    // The Mac sign-in page's "Use Nomad on this Mac": its Apple checks pass from now on,
+    // so the window offers Done and the Mac stays on the hotspot (NomadCaptive.h).
+    server.on("/captive/release", HTTP_POST, [](AsyncWebServerRequest *request) {
+        if (g_staMode) { request->send(404, "application/json", "{\"error\":\"Not found\"}"); return; }
+        const bool ok = nomadCaptiveRelease(nomadCaptiveClientIp(request));
+        Serial.printf("[Captive] release for %s: %s\n",
+                      request->client() ? request->client()->remoteIP().toString().c_str() : "?",
+                      ok ? "ok" : "not a hotspot station");
+        AsyncWebServerResponse *r = request->beginResponse(ok ? 200 : 409, "application/json",
+            ok ? "{\"released\":true}" : "{\"released\":false}");
+        if (!r) { request->send(ok ? 200 : 409); return; }
+        r->addHeader("Cache-Control", "no-store");
+        request->send(r);
     });
 
     server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -7025,7 +7041,9 @@ Serial.println("SD Card initialized successfully!");
       };
       for (const auto &p : kProbePaths) {
         const char *page = p.apple ? "/appleindex.html" : "/index.html";
-        server.on(p.path, HTTP_GET, [page](AsyncWebServerRequest *request) {
+        const bool apple = p.apple;
+        server.on(p.path, HTTP_GET, [page, apple](AsyncWebServerRequest *request) {
+          if (apple && nomadCaptiveSendAppleSuccess(request)) return;
           nomadSendCardFile(request, page, "text/html", "no-cache");
         });
       }
