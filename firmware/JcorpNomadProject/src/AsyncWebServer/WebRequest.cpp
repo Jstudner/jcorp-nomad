@@ -7,6 +7,7 @@
 #include "AsyncWebServerLogging.h"
 
 #include <algorithm>
+#include <lwip/err.h>   // NOMAD PATCH nomad_ack_timeout
 #include <cstring>
 #include <memory>
 #include <utility>
@@ -50,6 +51,13 @@ enum {
 #define NOMAD_WS_MAX_LINE 4096
 #endif
 
+// NOMAD PATCH nomad_ack_timeout: AsyncTCP closes a connection whose sent data goes this long
+// without an ack (CONFIG_ASYNC_TCP_MAX_ACK_TIME, 5 s), and a reply still writing its file is cut
+// short there. The time is Nomad's to set; the counts are what /bench/lwip reports (2026-12-02).
+volatile uint32_t nomad_ack_timeout_ms = CONFIG_ASYNC_TCP_MAX_ACK_TIME;
+volatile uint32_t nomad_req_timeouts = 0, nomad_req_timeouts_mid = 0;   // all / with a reply unfinished
+volatile uint32_t nomad_req_aborts_mid = 0, nomad_req_resets_mid = 0;  // lwIP ERR_ABRT / peer ERR_RST, reply unfinished
+
 AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
   : _client(c), _server(s), _handler(NULL), _response(NULL), _onDisconnectfn(NULL), _temp(), _parseState(PARSE_REQ_START), _version(0),
     _method(AsyncWebRequestMethod::HTTP_UNKNOWN), _url(), _host(), _contentType(), _boundary(), _authorization(), _reqconntype(RCT_HTTP),
@@ -57,6 +65,7 @@ AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
     _multiParseState(0), _boundaryPosition(0), _itemStartIndex(0), _itemSize(0), _itemName(), _itemFilename(), _itemType(), _itemValue(), _itemBuffer(0),
     _itemBufferIndex(0), _itemIsFile(false), _chunkStartIndex(0), _chunkOffset(0), _chunkSize(0), _chunkedParseState(CHUNK_NONE), _chunkedLastChar(0),
     _tempObject(NULL) {
+  c->setAckTimeout(nomad_ack_timeout_ms);   // NOMAD PATCH nomad_ack_timeout
   c->onError(
     [](void *r, AsyncClient *c, int8_t error) {
       (void)c;
@@ -294,11 +303,18 @@ void AsyncWebServerRequest::_onAck(size_t len, uint32_t time) {
 }
 
 void AsyncWebServerRequest::_onError(int8_t error) {
-  (void)error;
+  // NOMAD PATCH nomad_ack_timeout: a reply ended by lwIP (ERR_ABRT: killed for a new connection's
+  // pcb, or aborted) or by the client (ERR_RST) before it finished
+  if (_response && !_response->_finished()) {
+    if (error == ERR_ABRT) nomad_req_aborts_mid++;
+    else if (error == ERR_RST) nomad_req_resets_mid++;
+  }
 }
 
 void AsyncWebServerRequest::_onTimeout(uint32_t time) {
   (void)time;
+  nomad_req_timeouts++;   // NOMAD PATCH nomad_ack_timeout
+  if (_response && !_response->_finished()) nomad_req_timeouts_mid++;
   // os_printf("TIMEOUT: %u, state: %s\n", time, _client->stateToString());
   // We do not need to lock the shared pointer here as we do no work after closing the client
   _client->close();

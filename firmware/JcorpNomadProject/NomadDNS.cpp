@@ -43,8 +43,14 @@ static const char *CAPTIVE_DOMAINS[] = {
   // windows
   "msftconnecttest.com",
   "msftncsi.com",
+  // samsung (its own check, next to google's)
+  "d2uzsrnmmf6tds.cloudfront.net",
+  // chromeos fallbacks
+  "www.googleapis.com",
+  "safebrowsing.google.com",
   // browsers / linux
   "detectportal.firefox.com",
+  "firefox-portal-detection.com",
   "nmcheck.gnome.org",
   "connectivity-check.ubuntu.com",
   "network-test.debian.org",

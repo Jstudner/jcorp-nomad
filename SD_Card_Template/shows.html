@@ -6,15 +6,15 @@
 <script>/* nomad-load-guard: reload, twice at most, when one of Nomad's own scripts or stylesheets fails to load */(function(){var k='nomadLoadGuard:'+location.pathname;window.addEventListener('error',function(e){var t=e.target;if(!t||!t.tagName)return;var s=t.tagName==='SCRIPT',c=t.tagName==='LINK'&&/stylesheet/i.test(t.rel||'');if(!s&&!c)return;var u=t.src||t.href||'';if(u.indexOf(location.origin+'/')!==0)return;var n=0;try{n=+sessionStorage.getItem(k)||0;}catch(x){return;}if(n>=2)return;try{sessionStorage.setItem(k,String(n+1));}catch(x){return;}setTimeout(function(){location.reload();},1500*(n+1));},true);window.addEventListener('load',function(){setTimeout(function(){try{sessionStorage.removeItem(k);}catch(x){}},15000);});})();</script>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Nomad • Shows</title>
-<link rel="stylesheet" href="/assets/plyr.css" />
-<link rel="stylesheet" href="/master.css">
-<script src="/theme-boot.js?v=5"></script>
-<script src="/nomad-icons.js?v=1"></script>
-<script src="/assets/nomad-marks.js?v=1"></script>
-<script src="/nomad-utils.js?v=52"></script>
+<link rel="stylesheet" href="/assets/plyr.css?v=2ee7208017" />
+<link rel="stylesheet" href="/master.css?v=01b08248bb">
+<script src="/theme-boot.js?v=04011d39ba"></script>
+<script src="/nomad-icons.js?v=d76ad81542"></script>
+<script src="/assets/nomad-marks.js?v=169de3f39f"></script>
+<script src="/nomad-utils.js?v=7df66aeb0a"></script>
 <script>document.addEventListener('DOMContentLoaded', () => NomadPlyr.ready());</script>
-<script src="/assets/plyr.min.js"></script>
-<script src="/theme-manager.js?v=5"></script>
+<script src="/assets/plyr.min.js?v=7572410db5"></script>
+<script src="/theme-manager.js?v=d7dd0be25a"></script>
 <style>
   /* Functional CSS: Shows-specific layout and Plyr.js customization */
   :root{
@@ -1211,6 +1211,12 @@ async function openVideo(src, useResume=false, ep=null){
     recordProgress(playing, startTime, videoPlayer.duration);
   }, { once: true });
 
+  // the player shows at once: on a busy Nomad the first player build and the subtitles can take
+  // seconds, and a tap that shows nothing gets tapped again
+  videoModal.style.display = 'flex';
+  NomadBack.open('sheet', closeSheet);
+  videoTitle.textContent = currentEpisode.name || '';
+
   if (!window.plyrInstance) {
     // shared player build (nomad-utils.js). captions.update makes Plyr notice tracks appended
     // after the player exists. Set per player, not in NomadPlyr's defaults: 'addtrack' also
@@ -1257,9 +1263,6 @@ async function openVideo(src, useResume=false, ep=null){
   upNext.reset();
   if (window.videoMarks) videoMarks.refresh();
 
-  videoModal.style.display = 'flex';
-  NomadBack.open('sheet', closeSheet);
-  videoTitle.textContent = currentEpisode.name || '';
   updateNextBtn();
   setMediaSession(currentEpisode);
 

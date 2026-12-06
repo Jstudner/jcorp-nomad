@@ -1,123 +1,157 @@
 <!DOCTYPE html>
-<!-- Version 4 -->
+<!-- Version 6. The same page as index.html and appleindex.html: older firmware sends Apple
+     devices appleindex.html, so both names carry it. -->
 <html lang="en">
 <head>
     <meta charset="UTF-8">
 <script>/* nomad-load-guard: reload, twice at most, when one of Nomad's own scripts or stylesheets fails to load */(function(){var k='nomadLoadGuard:'+location.pathname;window.addEventListener('error',function(e){var t=e.target;if(!t||!t.tagName)return;var s=t.tagName==='SCRIPT',c=t.tagName==='LINK'&&/stylesheet/i.test(t.rel||'');if(!s&&!c)return;var u=t.src||t.href||'';if(u.indexOf(location.origin+'/')!==0)return;var n=0;try{n=+sessionStorage.getItem(k)||0;}catch(x){return;}if(n>=2)return;try{sessionStorage.setItem(k,String(n+1));}catch(x){return;}setTimeout(function(){location.reload();},1500*(n+1));},true);window.addEventListener('load',function(){setTimeout(function(){try{sessionStorage.removeItem(k);}catch(x){}},15000);});})();</script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="description" content="Jcorp Nomad Media Server - Instructions for Apple Devices">
-    <title>Jcorp Nomad - Instructions (Apple)</title>
+    <script>
+    // a browser that came by address (or a desktop/Android browser sent by a check) goes to the
+    // menu before the page's styles and scripts load; the same test runs again below
+    (function() {
+        var ua = navigator.userAgent, h = location.hostname.toLowerCase();
+        var ours = /^[0-9.]+$/.test(h) || /^(www\.)?nomad(\.local|\.lan|\.home)?$/.test(h);
+        var fromCheck = /[?&]portal(=|&|$)/.test(location.search) || !ours;
+        var apple = /iPhone|iPad|iPod|Macintosh/.test(ua);
+        var sheet = /Android/.test(ua) && /; wv\)/.test(ua);
+        var browser = !apple && !sheet && /(Chrome|CriOS|Firefox|FxiOS|Edg|SamsungBrowser)\//.test(ua);
+        if (!fromCheck || browser) location.replace('/menu');
+    })();
+    </script>
+    <meta name="description" content="Jcorp Nomad Media Server">
+    <title>Jcorp Nomad</title>
     <link rel="icon" href="favicon.ico" type="image/x-icon">
-    <link rel="stylesheet" href="/master.css">
-    <script src="/theme-boot.js?v=5"></script>
-    <script src="/theme-manager.js?v=5"></script>
+    <link rel="stylesheet" href="/master.css?v=01b08248bb">
+    <script src="/theme-boot.js?v=04011d39ba"></script>
+    <script src="/theme-manager.js?v=d7dd0be25a"></script>
     <style>
-        /* layout only, colors come from master.css tokens so it follows dark/custom themes */
-        html, body { height: 100%; }
+        /* layout only: colours, type and radii come from master.css tokens, so themes apply */
+        html, body { min-height: 100%; }
         body {
             margin: 0;
             font-family: var(--font-primary);
             background: var(--bg);
             color: var(--text);
-            text-align: center;
             display: flex;
             flex-direction: column;
         }
-        /* uses master.css's shared header components (like menu.html) so it looks like part of the app */
+        /* the panel sits in the middle when there's room and scrolls when there isn't
+           (a phone on its side, the Mac sign-in window) */
         .content {
             flex: 1;
-            padding: 20px;
             display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-        }
-        .instructions {
-            font-size: 1.1em;
-            background: var(--card);
-            color: var(--text);
-            border-radius: var(--radius);
-            box-shadow: var(--shadow);
-            width: 90%;
-            max-width: 500px;
-            padding: 28px 24px;
+            padding: var(--spacing-xl) var(--spacing-lg);
             box-sizing: border-box;
-            text-align: center;
         }
-        .instructions h3 {
-            margin: 0 0 10px;
+        .panel {
+            margin: auto;
+            width: 100%;
+            max-width: 440px;
+            box-sizing: border-box;
+            padding: var(--spacing-xl);
+            background: var(--card);
+            border: 1px solid var(--card-border);
+            border-radius: var(--radius-large);
+            box-shadow: var(--shadow);
         }
-        .instructions > p {
-            margin: 0 0 18px;
+        body.pending .panel { visibility: hidden; }   /* until the script has picked the steps */
+        .panel h1 {
+            margin: 0;
+            font-size: var(--font-size-large);
+            font-weight: var(--font-weight-bold);
+            line-height: 1.25;
         }
-        .instructions > p:empty {
-            display: none;
+        .panel .sub {
+            margin: var(--spacing-xs) 0 0;
+            color: var(--muted);
+            font-size: var(--font-size-small);
         }
-        .instructions ol {
-            list-style-position: inside;
-            margin: 0 0 18px;
+        /* Nomad's address, the same box everywhere */
+        .addr {
+            display: flex;
+            gap: var(--spacing-sm);
+            margin-top: var(--spacing-lg);
+        }
+        .addr input {
+            flex: 1;
+            min-width: 0;
+            min-height: 44px;
+            padding: 0 var(--spacing-md);
+            box-sizing: border-box;
+            font-family: var(--font-mono);
+            font-size: 1rem;
+            color: var(--text);
+            background: var(--bg);
+            border: 1px solid var(--card-border);
+            border-radius: var(--radius-medium);
+        }
+        .addr .btn { min-height: 44px; flex: none; }
+        .msg {
+            margin: var(--spacing-xs) 0 0;
+            min-height: 1.25em;
+            font-size: var(--font-size-small);
+            color: var(--muted);
+        }
+        /* numbered steps */
+        .steps-list {
+            list-style: none;
+            counter-reset: step;
+            margin: var(--spacing-md) 0 0;
             padding: 0;
             display: flex;
             flex-direction: column;
-            gap: 12px;
+            gap: var(--spacing-md);
         }
-        /* mobile steps show by default, PC steps + "Go to Menu" appear once adjustForDevice() sees a wide screen */
-        .step-pc { display: none; }
-        body.is-pc .step-pc { display: list-item; }
-        body.is-pc .step-mobile { display: none; }
-        /* macos specific, the captive sign in window has no "use without internet" variation, so they get a button that changes the cancel into a 'done' button which then releases the hotspot */
-        .step-mac, .mac-only { display: none; }
-        body.is-mac .step-mac { display: list-item; }
-        body.is-mac .step-pc { display: none; }
-        body.is-mac .mac-only { display: flex; }
-        body.is-mac #goToMenuButton { display: none !important; }
-        #macStatus { margin: 12px 0 0; }
-        #macStatus:empty { display: none; }
-        .copy-row {
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 8px;
+        .steps-list li {
+            counter-increment: step;
+            display: grid;
+            grid-template-columns: 1.5em 1fr;
+            line-height: 1.4;
         }
-        #copyLink {
-            flex: 1 1 200px;
-            max-width: 240px;
-            padding: 8px;
-            font-size: 1em;
-            text-align: center;
+        .steps-list li::before {
+            content: counter(step) ".";
+            font-weight: var(--font-weight-bold);
+            color: var(--muted);
+        }
+        /* actions: full width, finger-sized */
+        .act { margin-top: var(--spacing-lg); }
+        .act .btn {
+            width: 100%;
+            min-height: 48px;
+            font-size: 1rem;
             box-sizing: border-box;
-            word-wrap: break-word;
-            border: 1px solid var(--card-border);
-            border-radius: var(--radius-small);
-            background: var(--bg);
-            color: var(--text);
         }
-        .buttons {
-            display: none;
-            flex-wrap: wrap;
-            justify-content: center;
-            gap: 15px;
-            margin-top: 20px;
+        .act .note {
+            margin: var(--spacing-xs) 0 0;
+            font-size: var(--font-size-small);
+            color: var(--muted);
+            text-align: center;
         }
-        .buttons a {
-            font-size: 1.2em;
-            padding: 15px 25px;
+        .or {
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-md);
+            margin-top: var(--spacing-lg);
+            font-size: var(--font-size-small);
+            color: var(--muted);
         }
-        @media (max-width: 600px) {
-            .buttons {
-                flex-direction: column;
-                gap: 10px;
-            }
-            .buttons a {
-                width: 90%;
-                padding: 12px;
-                font-size: 1em;
-            }
+        .or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--card-border); }
+        /* one device's steps show */
+        .steps { display: none; }
+        body.on-ios .steps.ios, body.on-mac .steps.mac, body.on-mac-set .steps.mac-set,
+        body.on-android .steps.android, body.on-other .steps.other { display: block; }
+        .act + .steps-list { margin-top: var(--spacing-lg); }
+        @media (max-width: 380px), (max-height: 520px) {
+            .content { padding: var(--spacing-md); }
+            .panel { padding: var(--spacing-lg); }
+        }
+        @media (max-width: 380px) {
+            .addr input { font-size: 0.9rem; padding: 0 var(--spacing-sm); }
         }
     </style>
 </head>
-<body>
+<body class="pending">
     <header>
         <div class="brand">
             <div class="logo" aria-hidden="false">
@@ -130,107 +164,141 @@
     </header>
 
     <div class="content">
-        <div class="instructions" id="instructions">
-            <h3 id="instructionHeader">Connect to Nomad</h3>
-            <p id="instructionText"></p>
-            <ol id="instructionList">
-                <li>Copy this link.</li>
-                <li>
-                    <div class="copy-row">
-                        <input type="text" value="192.168.4.1/menu" id="copyLink" readonly>
-                        <button id="copyLinkButton" type="button" class="btn btn-success">Copy link</button>
-                    </div>
-                </li>
-                <li class="step-mobile">Tap "Cancel" in the top-right corner.</li>
-                <li class="step-mobile">Select "Use Without Internet".</li>
-                <li class="step-mobile">Paste the link into your browser.</li>
-                <li class="step-pc">Open the link in a new browser tab.</li>
-                <li class="step-mac" id="macStepUse">Click "Use Nomad on this Mac" below.</li>
-                <li class="step-mac">Click "Done" at the top of this window.</li>
-                <li class="step-mac">Paste the link into your browser.</li>
-            </ol>
-        </div>
+        <main class="panel">
+            <h1>Connect to Nomad</h1>
+            <p class="sub">Nomad's Wi-Fi has no internet.</p>
+            <div class="addr">
+                <input type="text" id="addr" readonly aria-label="Nomad's address">
+                <button type="button" class="btn btn-success" id="copyButton">Copy</button>
+            </div>
+            <p class="msg" id="copyMsg" role="status"></p>
 
-        <!-- Macs only, see NomadCaptive.h in the firmware -->
-        <div class="buttons mac-only" id="macUseButtonRow">
-            <button type="button" class="btn btn-primary" id="macUseButton">Use Nomad on this Mac</button>
-        </div>
-        <p id="macStatus" role="status"></p>
+            <!-- iPhone and iPad sign-in sheet. Cancel then Use Without Internet keeps the Wi-Fi
+                 joined with mobile data still the phone's internet; Safari reaches Nomad's address
+                 over the Wi-Fi. -->
+            <div class="steps ios">
+                <ol class="steps-list">
+                    <li>Copy the link.</li>
+                    <li>Tap "Cancel", then "Use Without Internet". Your mobile data will still work.</li>
+                    <li>Paste the link into Safari.</li>
+                </ol>
+            </div>
 
-        <!-- shown on wide screens only -->
-        <div class="buttons" id="goToMenuButton">
-            <a class="btn btn-primary" href="/menu">Go to menu</a>
-        </div>
+            <!-- Mac sign-in window, on firmware that can let this Mac through (NomadCaptive.h):
+                 its Apple checks then pass, and the window offers Done instead of only Cancel,
+                 which would leave the Wi-Fi. -->
+            <div class="steps mac">
+                <div class="act">
+                    <button type="button" class="btn btn-primary" id="stayButton">Stay connected</button>
+                    <p class="note" id="stayMsg" role="status">Keeps this Mac on Nomad's Wi-Fi</p>
+                </div>
+                <ol class="steps-list">
+                    <li>Copy the link.</li>
+                    <li>Click "Done" at the top of this window.</li>
+                    <li>Paste the link into your browser.</li>
+                </ol>
+            </div>
+
+            <!-- the same Mac once it's been let through: the window now offers Done -->
+            <div class="steps mac-set">
+                <ol class="steps-list">
+                    <li>Copy the link.</li>
+                    <li>Click "Done" at the top of this window.</li>
+                    <li>Paste the link into your browser.</li>
+                </ol>
+            </div>
+
+            <!-- Android sign-in page. "Open in browser" is a link that isn't http, which makes
+                 Android show "Continue anyway via browser": that makes this Wi-Fi the phone's
+                 network (mobile data stops while on it) and opens the browser at Nomad's address.
+                 The sign-in page itself is bound to this Wi-Fi while mobile data stays the phone's
+                 internet, so Nomad also works right here. -->
+            <div class="steps android">
+                <div class="act">
+                    <a class="btn btn-primary" href="intent://192.168.4.1/menu#Intent;scheme=http;end">Open in browser</a>
+                    <p class="note">Then tap "Continue anyway via browser". Your mobile data won't work while you're on Nomad.</p>
+                </div>
+                <div class="or">or</div>
+                <div class="act">
+                    <a class="btn btn-ghost" href="/menu">Use in this window</a>
+                    <p class="note">Your mobile data will still work.</p>
+                </div>
+            </div>
+
+            <!-- computers, other sign-in windows, older firmware's Macs -->
+            <div class="steps other">
+                <div class="act"><a class="btn btn-primary" href="/menu">Go to menu</a></div>
+            </div>
+        </main>
     </div>
+    <noscript><p style="text-align:center"><a href="/menu">Go to menu</a></p></noscript>
 
     <script>
     (function() {
-        const copyLink = document.getElementById('copyLink');
-        const copyLinkButton = document.getElementById('copyLinkButton');
-        const instructionHeader = document.getElementById('instructionHeader');
-        const instructionText = document.getElementById('instructionText');
-        const goToMenuButton = document.getElementById('goToMenuButton');
+        var ua = navigator.userAgent;
+        var host = location.hostname.toLowerCase();
+        var numeric = /^[0-9.]+$/.test(host);
+        var ours = numeric || /^(www\.)?nomad(\.local|\.lan|\.home)?$/.test(host);
+        // ?portal: opened by an OS connectivity check (the firmware's redirect). Older firmware
+        // served this page under the checker's hostname instead, which counts the same.
+        var fromCheck = /[?&]portal(=|&|$)/.test(location.search) || !ours;
+        var touch = navigator.maxTouchPoints > 1;
+        var ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && touch);   // iPadOS says Macintosh
+        var mac = /Macintosh/.test(ua) && !touch;
+        var androidSheet = /Android/.test(ua) && /; wv\)/.test(ua);                  // the sign-in page is a WebView
+        // A real browser that can load this page can load the menu. Apple's sheet and window
+        // don't reliably say they aren't Safari, so Apple devices only skip ahead when they came
+        // by address, never from a check.
+        var browser = !ios && !mac && !androidSheet && /(Chrome|CriOS|Firefox|FxiOS|Edg|SamsungBrowser)\//.test(ua);
+        if (!fromCheck || browser) { location.replace('/menu'); return; }
 
-        copyLinkButton.addEventListener('click', () => {
-            copyLink.select();
-            copyLink.setSelectionRange(0, 99999); // iOS Safari needs an explicit range to select
-            try {
-                // navigator.clipboard needs HTTPS and we're plain HTTP, so use execCommand
-                // it returns false, without throwing, when the browser refused
-                if (!document.execCommand('copy')) throw new Error('copy refused');
-                alert('Link copied');
-            } catch (e) {
-                alert("Couldn't copy. The link is selected, copy it by hand.");
-            }
+        var addr = document.getElementById('addr');
+        var copyMsg = document.getElementById('copyMsg');
+        addr.value = (numeric ? location.host : '192.168.4.1') + '/menu';
+        function pick() { addr.focus(); addr.select(); addr.setSelectionRange(0, 99999); }
+        addr.addEventListener('focus', pick);
+        // alert() does nothing in the Mac sign-in window, so the result shows under the box
+        document.getElementById('copyButton').addEventListener('click', function() {
+            pick();
+            var ok = false;
+            try { ok = document.execCommand('copy'); } catch (e) {}
+            copyMsg.textContent = ok ? 'Copied' : "Couldn't copy. Copy the selected link by hand.";
         });
 
-        // PCs get a "Go to menu" button + different steps, phones get the captive-portal steps.
-        // just toggles pre-rendered steps, doesnt rebuild markup
-        function adjustForDevice() {
-            const isPC = window.innerWidth > 600;
-            document.body.classList.toggle('is-pc', isPC);
-            if (isPC) {
-                instructionHeader.textContent = "You're on a PC!";
-                instructionText.textContent = '';
-            } else {
-                instructionHeader.textContent = 'Connect to Nomad';
-                instructionText.textContent = '';
-            }
-            goToMenuButton.style.display = isPC ? 'flex' : 'none';
+        function show(which) {
+            document.body.classList.add('on-' + which);
+            document.body.classList.remove('pending');
         }
+        if (ios) { show('ios'); return; }
+        if (androidSheet) { show('android'); return; }
+        if (!mac) { show('other'); return; }
 
-        adjustForDevice();
+        // Mac: the button only where the firmware can let it through (older firmware: 404)
+        var settled = false;
+        function settle(which) { if (!settled) { settled = true; show(which); } }
+        setTimeout(function() { settle('other'); }, 3000);
+        fetch('/captive/status', { cache: 'no-store' })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(s) { settle(!s || !s.release ? 'other' : s.released ? 'mac-set' : 'mac'); })
+            .catch(function() { settle('other'); });
 
-        // a mac not an ipad, and ipad os also says "Macintosh", but has a touch screen
-        const isMac = /Macintosh/.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1);
-        if (isMac) {
-            document.body.classList.add('is-mac');
-            const macUseButton = document.getElementById('macUseButton');
-            const macStatus = document.getElementById('macStatus');
-            const released = /[?&]released=1(&|$)/.test(location.search);
-            if (released) {
-                instructionHeader.textContent = 'This Mac is set';
-                instructionText.textContent = 'This Mac will stay on Nomad\'s Wi-Fi. There is no internet on it.';
-                document.getElementById('macStepUse').style.display = 'none';
-                macUseButton.parentNode.style.display = 'none';
-            } else {
-                instructionHeader.textContent = 'Connect to Nomad';
-            }
-            macUseButton.addEventListener('click', () => {
-                macUseButton.disabled = true;
-                macStatus.textContent = 'One moment...';
-                fetch('/captive/release', { method: 'POST', cache: 'no-store' })
-                    .then(r => {
-                        if (!r.ok) throw new Error('HTTP ' + r.status);
-                        // a fresh page load is when the window checks again and offers 'Done', not /hotspot-detect.html
-                        location.replace('/appleindex.html?released=1');
-                    })
-                    .catch(() => {
-                        macUseButton.disabled = false;
-                        macStatus.textContent = "Nomad didn't answer. Try again, or leave and rejoin Nomad's Wi-Fi.";
-                    });
-            });
-        }
+        var stayButton = document.getElementById('stayButton');
+        var stayMsg = document.getElementById('stayMsg');
+        stayButton.addEventListener('click', function() {
+            stayButton.disabled = true;
+            fetch('/captive/release', { method: 'POST', cache: 'no-store' })
+                .then(function(r) {
+                    // 409: Nomad has no lease for this address
+                    if (r.status === 409) { stayButton.disabled = false; stayMsg.textContent = "Nomad can't find this Mac. Rejoin its Wi-Fi and try again."; return; }
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    // the window checks again, and offers Done, on a full page load
+                    location.replace('/?portal');
+                })
+                .catch(function() {
+                    stayButton.disabled = false;
+                    stayMsg.textContent = "Nomad didn't answer. Try again.";
+                });
+        });
     })();
     </script>
 </body>

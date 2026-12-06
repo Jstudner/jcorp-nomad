@@ -75,16 +75,99 @@ RTC_NOINIT_ATTR static uint32_t g_runLoopAt;
 RTC_NOINIT_ATTR static char g_runHeldBy[2][16];
 static uint32_t g_prevLoopAt = 0;
 static char g_prevHeldBy[2][16] = { "", "" };
+// Who had the CPU while it stalled: the three tasks that ran most in the last ~60 s before the
+// heartbeat gave up (share of one core, %), the task on core 1 at that moment (loop() and the UI
+// task are pinned there) and loop()'s own state.
+RTC_NOINIT_ATTR static char g_runHog[3][16];
+RTC_NOINIT_ATTR static uint32_t g_runHogPct;    // three bytes, busiest first
+RTC_NOINIT_ATTR static char g_runOnCore1[16];
+RTC_NOINIT_ATTR static uint32_t g_runLoopState; // eTaskState + 1, 0 unknown
+static char g_prevHog[3][16] = { "", "", "" };
+static uint8_t g_prevHogPct[3] = { 0, 0, 0 };
+static char g_prevOnCore1[16] = "";
+static uint32_t g_prevLoopState = 0;
 static const char *const kLoopSteps[] = { "", "firmware", "safe mode", "usage", "bench", "flash mode", "button",
   "power", "wifi", "screen", "scan", "card", "streams", "dlna", "tasks", "chat", "menu", "idle" };
 #define LOOP_AT(n) (g_runLoopAt = (n))
 static volatile uint32_t g_beatLoop = 0, g_beatUi = 0;
 static volatile bool g_beatUiOn = false;
+// Run-time counters of every task, read when a stamp is first 30 s late and again when the
+// heartbeat gives up. Kept in PSRAM, allocated the first time a stamp is late.
+struct NomadRunSnap { TaskHandle_t h; configRUN_TIME_COUNTER_TYPE run; };
+static constexpr int NOMAD_SNAP_MAX = 48;
+static NomadRunSnap *g_heartSnap = nullptr;
+static int g_heartSnapN = 0;
+static int64_t g_heartSnapUs = 0;
+static TaskStatus_t *nomadTaskStates(UBaseType_t &n) {
+  const UBaseType_t cap = uxTaskGetNumberOfTasks() + 4;
+  TaskStatus_t *st = (TaskStatus_t *)heap_caps_malloc(cap * sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  n = st ? uxTaskGetSystemState(st, cap, NULL) : 0;
+  return st;
+}
+static void nomadHeartSnap() {
+  if (!g_heartSnap) g_heartSnap = (NomadRunSnap *)heap_caps_malloc(NOMAD_SNAP_MAX * sizeof(NomadRunSnap), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!g_heartSnap) return;
+  UBaseType_t n = 0;
+  TaskStatus_t *st = nomadTaskStates(n);
+  if (!st) return;
+  g_heartSnapN = 0;
+  for (UBaseType_t i = 0; i < n && g_heartSnapN < NOMAD_SNAP_MAX; i++) g_heartSnap[g_heartSnapN++] = { st[i].xHandle, st[i].ulRunTimeCounter };
+  g_heartSnapUs = esp_timer_get_time();
+  free(st);
+}
+static void nomadHeartBlame() {
+  memset(g_runHog, 0, sizeof(g_runHog));
+  g_runHogPct = 0;
+  strlcpy(g_runOnCore1, "-", sizeof(g_runOnCore1));
+  g_runLoopState = 0;
+  TaskHandle_t c1 = xTaskGetCurrentTaskHandleForCore(1);
+  if (c1) strlcpy(g_runOnCore1, pcTaskGetName(c1), sizeof(g_runOnCore1));
+  TaskHandle_t lt = xTaskGetHandle("loopTask");
+  if (lt) g_runLoopState = (uint32_t)eTaskGetState(lt) + 1;
+  if (!g_heartSnap || !g_heartSnapN) return;
+  UBaseType_t n = 0;
+  TaskStatus_t *st = nomadTaskStates(n);
+  if (!st) return;
+  const int64_t span = esp_timer_get_time() - g_heartSnapUs;
+  uint32_t best[3] = { 0, 0, 0 };
+  for (UBaseType_t i = 0; i < n; i++) {
+    configRUN_TIME_COUNTER_TYPE was = st[i].ulRunTimeCounter;   // a task born since: all of its time
+    for (int k = 0; k < g_heartSnapN; k++) if (g_heartSnap[k].h == st[i].xHandle) { was = g_heartSnap[k].run; break; }
+    const uint32_t d = (uint32_t)(st[i].ulRunTimeCounter - was);
+    if (!strncmp(st[i].pcTaskName, "IDLE", 4)) continue;
+    for (int r = 0; r < 3; r++) {
+      if (d <= best[r]) continue;
+      for (int m = 2; m > r; m--) { best[m] = best[m - 1]; memcpy(g_runHog[m], g_runHog[m - 1], 16); }
+      best[r] = d;
+      strlcpy(g_runHog[r], st[i].pcTaskName, 16);
+      break;
+    }
+  }
+  free(st);
+  for (int r = 0; r < 3; r++) {
+    const uint32_t pct = span > 0 ? (uint32_t)((uint64_t)best[r] * 100 / (uint64_t)span) : 0;
+    g_runHogPct |= (pct > 255 ? 255 : pct) << (8 * r);
+  }
+}
 static void nomadHeartCheck(void *) {
+  // The stamps first, the clock after: loop() and the UI task stamp from core 1 while this runs on
+  // core 0, and the wifi task can hold this one up between two reads. A stamp newer than `now`
+  // made the unsigned difference ~49 days, a restart for a loop that was fine (one every few hours
+  // under four films). Signed as well, so a stamp that still lands after `now` reads as on time.
+  const uint32_t beatLoop = g_beatLoop, beatUi = g_beatUi;
   const uint32_t now = millis();
-  const int which = (now - g_beatLoop > NOMAD_HEART_MS) ? 1 : (g_beatUiOn && now - g_beatUi > NOMAD_HEART_MS) ? 2 : 0;
+  const int32_t lateLoop = (int32_t)(now - beatLoop), lateUi = g_beatUiOn ? (int32_t)(now - beatUi) : 0;
+  const int32_t late = max(lateLoop, lateUi);
+  static bool snapped = false;
+  if (late < 30000) snapped = false;
+  else if (!snapped) { snapped = true; nomadHeartSnap(); }
+  const int which = (lateLoop > (int32_t)NOMAD_HEART_MS) ? 1 : (lateUi > (int32_t)NOMAD_HEART_MS) ? 2 : 0;
   if (!which) return;
   g_runHung = which;
+  nomadHeartBlame();
+  esp_rom_printf("[HEART] busiest: %s %u%%, %s %u%%, %s %u%%; core 1 on %s; loopTask state %u\n",
+                 g_runHog[0], (unsigned)(g_runHogPct & 0xff), g_runHog[1], (unsigned)((g_runHogPct >> 8) & 0xff),
+                 g_runHog[2], (unsigned)((g_runHogPct >> 16) & 0xff), g_runOnCore1, (unsigned)g_runLoopState);
   extern SemaphoreHandle_t sdMutex;
   TaskHandle_t held[2] = { sdMutex ? xSemaphoreGetMutexHolder(sdMutex) : nullptr, SD_MMC.lockHolder() };
   for (int i = 0; i < 2; i++) strlcpy(g_runHeldBy[i], held[i] ? pcTaskGetName(held[i]) : "-", sizeof(g_runHeldBy[i]));
@@ -153,6 +236,15 @@ static void nomadSafeBoot() {
       for (const char *c = g_runHeldBy[i]; *c; ++c) ok &= (*c >= 0x20 && *c < 0x7f);
       strlcpy(g_prevHeldBy[i], ok ? g_runHeldBy[i] : "?", sizeof(g_prevHeldBy[i]));
     }
+    auto clean = [](char *dst, char *src) {
+      src[15] = 0;
+      bool ok = true;
+      for (const char *c = src; *c; ++c) ok &= (*c >= 0x20 && *c < 0x7f);
+      strlcpy(dst, ok ? src : "?", 16);
+    };
+    for (int i = 0; i < 3; i++) { clean(g_prevHog[i], g_runHog[i]); g_prevHogPct[i] = (g_runHogPct >> (8 * i)) & 0xff; }
+    clean(g_prevOnCore1, g_runOnCore1);
+    g_prevLoopState = g_runLoopState <= 6 ? g_runLoopState : 0;
   }
   g_runLoopAt = 0;
   g_runMagic = SAFE_MAGIC; g_runUpS = 0; g_runMemMin = 0; g_runGrowWrite = 0; g_runHung = 0;
@@ -203,10 +295,10 @@ static void nomadSafeBoot() {
 // once the server is up, so the admin's log has it
 static void nomadSafeLog() {
   if (g_prevRunHung)
-    webLogf("warning", "Restarted: %s stopped for 90 s%s%s (card lock: %s, card driver: %s)",
+    webLogf("warning", "Restarted: %s stopped for 90 s%s%s (card lock: %s, card driver: %s, busiest: %s %u%%)",
             g_prevRunHung == 1 ? "the main loop" : "the screen task",
             g_prevRunHung == 1 ? " at " : "", g_prevRunHung == 1 ? kLoopSteps[g_prevLoopAt] : "",
-            g_prevHeldBy[0], g_prevHeldBy[1]);
+            g_prevHeldBy[0], g_prevHeldBy[1], g_prevHog[0][0] ? g_prevHog[0] : "-", (unsigned)g_prevHogPct[0]);
   if (!g_safeMode) return;
   if (g_crash.stored)
     webLogf("error", "Safe mode: crashed %u times in a row, last in %s at 0x%08x. Indexing and TV support are off until a normal start.",
@@ -294,6 +386,11 @@ static String supportJson() {
       if (g_prevRunHung == 1) prev["at"] = kLoopSteps[g_prevLoopAt];
       prev["cardLock"] = g_prevHeldBy[0];
       prev["driverLock"] = g_prevHeldBy[1];
+      JsonArray hogs = prev["busiest"].to<JsonArray>();   // tasks that ran most in the minute before, % of one core
+      for (int i = 0; i < 3; i++) if (g_prevHog[i][0]) { JsonObject h = hogs.add<JsonObject>(); h["task"] = g_prevHog[i]; h["pct"] = g_prevHogPct[i]; }
+      prev["core1"] = g_prevOnCore1;
+      static const char *const kStates[] = { "?", "running", "ready", "blocked", "suspended", "deleted", "invalid" };
+      prev["loopState"] = kStates[g_prevLoopState];
     }
   }
   JsonObject resets = d["resets"].to<JsonObject>();   // every start so far, by how it began

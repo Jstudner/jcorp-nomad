@@ -7,6 +7,9 @@
 //   before the signature length | zero padding
 // The meta has the board, version and channel, and is covered by the signature.
 //
+// Or a pack: the .nomadfw with the interface files it goes with (NomadPack.h), same extension.
+// Bytes past the pack's header go to the firmware writer below or to NomadPack.h.
+//
 // What keeps a bad update from bricking it:
 //   - only the slot that isn't running gets written, so a failure before the switch
 //     leaves Nomad as it was
@@ -47,11 +50,7 @@
 // which board this firmware drives: an image for another one is refused (a USB-C image
 // on a USB-A board runs fine with a dark screen, which no self-test can see)
 #ifndef NOMAD_BOARD_ID
-#if defined(NOMAD_BOARD_P4_NANO)
-#define NOMAD_BOARD_ID "p4-nano"
-#elif defined(CONFIG_IDF_TARGET_ESP32P4)
-#define NOMAD_BOARD_ID "p4-wifi6"
-#elif BOARD_USB_C
+#if BOARD_USB_C
 #define NOMAD_BOARD_ID "s3-usbc"
 #else
 #define NOMAD_BOARD_ID "s3-usba"
@@ -94,14 +93,16 @@ static const char *const FW_STATE_NAMES[] = { "idle", "receiving", "checking", "
 
 struct FwStage {
   volatile FwState state = FW_IDLE;
-  uint32_t total = 0;           // the whole .nomadfw
+  uint32_t total = 0;           // the whole file: a .nomadfw, or a pack
+  uint32_t imgTotal = 0;        // the .nomadfw in it (image + trailer)
+  uint32_t imgDone = 0;         // bytes of it through the writer
   volatile uint32_t accepted = 0;   // bytes taken in (queued or written)
   volatile uint32_t written = 0;    // bytes through the writer
   bool older = false;
   esp_ota_handle_t ota = 0;
   const esp_partition_t *part = nullptr;
   mbedtls_sha256_context sha;
-  uint8_t trailer[FW_TRAILER];
+  uint8_t *trailer = nullptr;   // FW_TRAILER bytes, in PSRAM from the first upload (fwBegin)
   String error;
   String version, board, channel;   // from the signed trailer, once checked
 };
@@ -113,6 +114,7 @@ struct FwBlock { size_t len; uint8_t data[]; };
 static QueueHandle_t g_fwQ = nullptr;
 static volatile bool g_fwServerUp = false;
 static bool g_fwProving = false;
+static volatile bool g_fwPackDue = false;   // the kept firmware's interface goes in from loop() (nomadFirmwareTick)
 static esp_timer_handle_t g_fwDeadline = nullptr;
 
 // "4.6.1" against "4.7": >0 when a is newer
@@ -131,27 +133,48 @@ static int fwCompare(const String &a, const String &b) {
 
 static void fwFail(const String &why) {
   if (g_fw.ota) { esp_ota_abort(g_fw.ota); g_fw.ota = 0; }
+  pkReset(true);
   g_fw.error = why;
   g_fw.state = FW_FAILED;
   webLogf("error", "Firmware update stopped: %s", why.c_str());
 }
 
+// A pack left from an earlier upload that never went in (dropped, or replaced by this one).
+// Hundreds of removals take too long for the network task: begin and abort only ask for it,
+// and the upload's writer (before its first byte) or loop() does it.
+static volatile bool g_fwDropDue = false;
+static void fwDropPack() {
+  g_fwDropDue = false;
+  pkReset(true);           // this session's half-received pack
+  nomadPackDropStale();    // one written down for a firmware that won't run
+}
+
+// the size is checked against the slot once the first bytes say whether it is a pack
 static bool fwBegin(uint32_t total, bool older) {
-  if (total <= FW_TRAILER + 4096) { g_fw.error = "That file is too small to be firmware."; g_fw.state = FW_FAILED; return false; }
+  if (total < PK_HEADER) { g_fw.error = "That file is too small to be firmware."; g_fw.state = FW_FAILED; return false; }
+  if (g_pkCommitting) { g_fw.error = "Interface files from the last update are still going in. Try again in a minute."; g_fw.state = FW_FAILED; return false; }
+  // a new firmware still proving itself has its interface written down and staged on the card;
+  // a second upload now would overwrite those staged files under it
+  if (g_fwProving || g_fwPackDue) { g_fw.error = "Nomad is still checking the last update. Try again in a minute."; g_fw.state = FW_FAILED; return false; }
   if (g_fw.ota) { esp_ota_abort(g_fw.ota); g_fw.ota = 0; }
+  for (FwBlock *old; g_fwQ && xQueueReceive(g_fwQ, &old, 0) == pdTRUE;) free(old);   // pieces of an upload given up on
   g_fw.part = esp_ota_get_next_update_partition(nullptr);
   if (!g_fw.part) { g_fw.error = "Nomad has no spare firmware slot (it needs one USB flash first)."; g_fw.state = FW_FAILED; return false; }
-  if (total - FW_TRAILER > g_fw.part->size) { g_fw.error = "That firmware is bigger than the slot it would go in."; g_fw.state = FW_FAILED; return false; }
   // erases as it goes: erasing 3 MB up front blocks for seconds
   esp_err_t e = esp_ota_begin(g_fw.part, OTA_WITH_SEQUENTIAL_WRITES, &g_fw.ota);
   if (e != ESP_OK) { g_fw.error = String("Couldn't start writing (") + esp_err_to_name(e) + ")."; g_fw.state = FW_FAILED; return false; }
+  g_fwDropDue = true;      // an old pack's leftovers go before this one's first byte
   g_fw.total = total;
+  g_fw.imgTotal = total;
+  g_fw.imgDone = 0;
   g_fw.accepted = 0;
   g_fw.written = 0;
   g_fw.older = older;
   g_fw.error = "";
   g_fw.version = g_fw.board = g_fw.channel = "";
-  memset(g_fw.trailer, 0, sizeof(g_fw.trailer));
+  if (!g_fw.trailer) g_fw.trailer = (uint8_t *)heap_caps_calloc(1, FW_TRAILER, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!g_fw.trailer) { esp_ota_abort(g_fw.ota); g_fw.ota = 0; g_fw.error = "Not enough memory to take the upload."; g_fw.state = FW_FAILED; return false; }
+  memset(g_fw.trailer, 0, FW_TRAILER);
   mbedtls_sha256_init(&g_fw.sha);
   mbedtls_sha256_starts(&g_fw.sha, 0);
   g_fw.state = FW_RECEIVING;
@@ -163,7 +186,7 @@ static bool fwCheckTrailer(const uint8_t imageSha[32]) {
   const uint8_t *t = g_fw.trailer;
   if (memcmp(t, "NOMADFW1", 8) != 0) { fwFail("That isn't a Nomad firmware file (.nomadfw)."); return false; }
   const uint32_t size = t[8] | (t[9] << 8) | (t[10] << 16) | ((uint32_t)t[11] << 24);
-  if (size != g_fw.total - FW_TRAILER) { fwFail("The file is cut short or padded."); return false; }
+  if (size != g_fw.imgTotal - FW_TRAILER) { fwFail("The file is cut short or padded."); return false; }
   if (memcmp(t + 12, imageSha, 32) != 0) { fwFail("The firmware doesn't match its own checksum. It was damaged on the way."); return false; }
   const size_t metaLen = t[44] | (t[45] << 8);
   if (metaLen == 0 || 46 + metaLen + 2 > FW_TRAILER) { fwFail("The firmware's description is unreadable."); return false; }
@@ -185,6 +208,8 @@ static bool fwCheckTrailer(const uint8_t imageSha[32]) {
   g_fw.version = String((const char *)(meta["version"] | ""));
   g_fw.channel = String((const char *)(meta["channel"] | ""));
   if (g_fw.board != NOMAD_BOARD_ID) { fwFail("That firmware is for a " + g_fw.board + " board and this one is " NOMAD_BOARD_ID "."); return false; }
+  // a pack's firmware that is already running: its interface still goes on
+  if (g_pk.active && fwCompare(g_fw.version, NOMAD_FW_VERSION) == 0) { g_pk.fwSame = true; return true; }
   if (!g_fw.older && fwCompare(g_fw.version, NOMAD_FW_VERSION) <= 0) {
     fwFail("That's " + g_fw.version + ", not newer than the " NOMAD_FW_VERSION " already running. Tick Allow older versions to go back.");
     return false;
@@ -192,40 +217,128 @@ static bool fwCheckTrailer(const uint8_t imageSha[32]) {
   return true;
 }
 
-// the next bytes of the file, in order. Image bytes go to the slot, the last 512 to the trailer
-static bool fwFeed(const uint8_t *data, size_t len) {
-  if (g_fw.state != FW_RECEIVING && g_fw.state != FW_PULLING) return false;
-  const uint32_t imageEnd = g_fw.total - FW_TRAILER;
+// The .nomadfw's bytes, in order. Image bytes go to the slot, the last 512 to the trailer.
+// True while all is well; when the last byte is in, it is checked and fwImgOk says so.
+static bool fwImgOk = false;
+static bool fwFeedImage(const uint8_t *data, size_t len) {
+  const uint32_t imageEnd = g_fw.imgTotal - FW_TRAILER;
   while (len) {
-    const uint32_t at = g_fw.written;
+    const uint32_t at = g_fw.imgDone;
     if (at < imageEnd) {
       const size_t n = min((size_t)(imageEnd - at), len);
       mbedtls_sha256_update(&g_fw.sha, data, n);
       esp_err_t e = esp_ota_write(g_fw.ota, data, n);
       if (e != ESP_OK) { fwFail(String("Writing the firmware failed (") + esp_err_to_name(e) + ")."); return false; }
-      g_fw.written += n; data += n; len -= n;
-    } else if (at < g_fw.total) {
-      const size_t n = min((size_t)(g_fw.total - at), len);
+      g_fw.imgDone += n; data += n; len -= n;
+    } else if (at < g_fw.imgTotal) {
+      const size_t n = min((size_t)(g_fw.imgTotal - at), len);
       memcpy(g_fw.trailer + (at - imageEnd), data, n);
-      g_fw.written += n; data += n; len -= n;
+      g_fw.imgDone += n; data += n; len -= n;
     } else {
       fwFail("More bytes arrived than the file has.");
       return false;
     }
   }
-  if (g_fw.written < g_fw.total) return true;
-  // the whole file: check it before it can ever be booted
-  g_fw.state = FW_CHECKING;
+  if (g_fw.imgDone < g_fw.imgTotal) return true;
+  // the whole image: check it before it can ever be booted. In a pack the interface is still
+  // arriving, so the upload stays open (receiving) while the image is checked
+  const FwState was = g_fw.state;
+  if (!g_pk.active) g_fw.state = FW_CHECKING;
   uint8_t sha[32];
   mbedtls_sha256_finish(&g_fw.sha, sha);
   mbedtls_sha256_free(&g_fw.sha);
   // trailer checks first, they're cheap and give clearer errors
   if (!fwCheckTrailer(sha)) return false;
-  esp_err_t e = esp_ota_end(g_fw.ota);   // then the IDF's own check of the image
-  g_fw.ota = 0;
-  if (e != ESP_OK) { fwFail(e == ESP_ERR_OTA_VALIDATE_FAILED ? "The firmware image is damaged." : String("Finishing the write failed (") + esp_err_to_name(e) + ")."); return false; }
-  g_fw.state = FW_READY;
-  webLogf("success", "Firmware %s checked and ready to restart into", g_fw.version.c_str());
+  if (g_pk.fwSame) {               // already running: nothing to boot into
+    esp_ota_abort(g_fw.ota);
+    g_fw.ota = 0;
+  } else {
+    esp_err_t e = esp_ota_end(g_fw.ota);   // then the IDF's own check of the image
+    g_fw.ota = 0;
+    if (e != ESP_OK) { fwFail(e == ESP_ERR_OTA_VALIDATE_FAILED ? "The firmware image is damaged." : String("Finishing the write failed (") + esp_err_to_name(e) + ")."); return false; }
+  }
+  fwImgOk = true;
+  (void)was;
+  return true;
+}
+
+// a pack has come in whole: firmware checked (or none, or the running one), interface checked
+static void fwPackDone() {
+  const bool newFirmware = g_pk.fwLen && !g_pk.fwSame;
+  if (!pkWritePending(newFirmware ? g_fw.version.c_str() : "")) { fwFail("Couldn't write the update's file list on the card."); return; }
+  const size_t staged = g_pk.staged.size(), same = g_pk.skipped;
+  const String build = String(g_pk.build);
+  if (newFirmware) {
+    g_fw.state = FW_READY;
+    g_pk.staged.clear();          // written down now: not removed when this state is reset
+    pkReset(false);
+    webLogf("success", "Firmware %s and interface %s checked (%u to update, %u already there); ready to restart into",
+            g_fw.version.c_str(), build.c_str(), (unsigned)staged, (unsigned)same);
+    return;
+  }
+  g_pk.staged.clear();
+  pkReset(false);
+  g_fw.state = FW_IDLE;
+  g_fw.error = "";
+  nomadPackCommitStart();
+}
+
+// The next bytes of the upload, in order: a .nomadfw, or a pack split between the firmware
+// writer and NomadPack.h
+static bool fwFeed(const uint8_t *data, size_t len) {
+  if (g_fw.state != FW_RECEIVING && g_fw.state != FW_PULLING) return false;
+  if (g_fw.written == 0) {
+    if (g_fwDropDue) fwDropPack();
+    g_pk.active = len >= 8 && memcmp(data, "NOMADPK1", 8) == 0;
+    fwImgOk = false;
+    if (g_pk.active && g_fw.state == FW_PULLING) { g_pk.active = false; fwFail("A download can only be firmware. Upload the update file from the admin page instead."); return false; }
+    if (!g_pk.active) {           // a plain .nomadfw
+      if (g_fw.total <= FW_TRAILER + 4096) { fwFail("That file is too small to be firmware."); return false; }
+      if (g_fw.total - FW_TRAILER > g_fw.part->size) { fwFail("That firmware is bigger than the slot it would go in."); return false; }
+    }
+  }
+  g_fw.written += len;
+  if (!g_pk.active) {
+    if (!fwFeedImage(data, len)) return false;
+    if (fwImgOk) {
+      g_fw.state = FW_READY;
+      webLogf("success", "Firmware %s checked and ready to restart into", g_fw.version.c_str());
+    }
+    return true;
+  }
+  String why;
+  while (len) {
+    if (g_pk.phase == PK_HEAD) {
+      const size_t n = min((size_t)(PK_HEADER - g_pk.headHave), len);
+      memcpy(g_pk.head + g_pk.headHave, data, n);
+      g_pk.headHave += n; data += n; len -= n;
+      if (g_pk.headHave < PK_HEADER) continue;
+      g_pk.fwLen = pkU32(g_pk.head + 12);
+      g_pk.uiLen = pkU32(g_pk.head + 16);
+      if (pkU32(g_pk.head + 8) != PK_HEADER || PK_HEADER + g_pk.fwLen + g_pk.uiLen != g_fw.total) { fwFail("The update file is cut short or damaged."); return false; }
+      if (g_pk.fwLen && (g_pk.fwLen <= FW_TRAILER + 4096 || g_pk.fwLen - FW_TRAILER > g_fw.part->size)) { fwFail("The firmware in the update file is the wrong size."); return false; }
+      if (!g_pk.fwLen) { esp_ota_abort(g_fw.ota); g_fw.ota = 0; }
+      g_fw.imgTotal = g_pk.fwLen;
+      g_pk.phase = g_pk.fwLen ? PK_FW : (g_pk.uiLen ? PK_UI_HEAD : PK_DONE);
+      g_pk.partAt = 0;
+    } else if (g_pk.phase == PK_FW) {
+      const size_t n = min((size_t)(g_pk.fwLen - g_pk.partAt), len);
+      if (!fwFeedImage(data, n)) return false;
+      g_pk.partAt += n; data += n; len -= n;
+      if (g_pk.partAt == g_pk.fwLen) { g_pk.phase = g_pk.uiLen ? PK_UI_HEAD : PK_DONE; g_pk.partAt = 0; }
+    } else if (g_pk.phase == PK_UI_HEAD || g_pk.phase == PK_UI_LIST || g_pk.phase == PK_UI_FILES) {
+      if (!pkFeedUi(data, len, why)) { fwFail(why); return false; }
+      len = 0;
+    } else {
+      fwFail("The update file is longer than it says.");
+      return false;
+    }
+  }
+  if (g_fw.written == g_fw.total) {
+    if (g_pk.uiLen && (g_pk.phase != PK_UI_FILES || g_pk.fi != g_pk.files.size())) { fwFail("The update file is cut short."); return false; }
+    if (g_pk.fwLen && !fwImgOk) { fwFail("The update file is cut short."); return false; }
+    fwPackDone();
+  }
   return true;
 }
 
@@ -297,6 +410,10 @@ static void fwPullWork(bool older) {
     JsonObject b = m["boards"][NOMAD_BOARD_ID];
     if (b.isNull()) { err = "nomadflash has no firmware for this board (" NOMAD_BOARD_ID ") on the " NOMAD_FW_CHANNEL " channel."; break; }
     version = String((const char *)(b["version"] | ""));
+    // firmware only. The download's certificate isn't checked (above), and a pack's interface
+    // files aren't signed, so a pack fetched here could carry anyone's pages. In WiFi Mode the
+    // interface comes through the admin page's Update, which the phone's browser fetches over
+    // checked HTTPS; packs are for uploads, behind the admin sign-in.
     url = String((const char *)(b["url"] | ""));
     size = b["size"] | 0;
     if (b["usbOnly"] | false) { err = version + " has to go on over USB, from nomadflash's Flash Firmware tab."; break; }
@@ -405,6 +522,7 @@ static bool fwChecksPass(bool &sd, bool &net, bool &heap) {
 }
 static void fwKeep(const char *how) {
   g_fwProving = false;
+  g_fwPackDue = true;
   if (g_fwDeadline) esp_timer_stop(g_fwDeadline);
   esp_ota_mark_app_valid_cancel_rollback();
   Preferences p;
@@ -422,6 +540,15 @@ static void nomadFirmwareBeforeRestart() {
 
 // from loop(): once it has been up long enough with everything working, keep it
 static void nomadFirmwareTick() {
+  if (g_fwPackDue && g_fw.state != FW_RECEIVING && g_fw.state != FW_PULLING && g_fw.state != FW_CHECKING) {
+    g_fwPackDue = false;
+    nomadPackCommitStart();
+  }
+  if (g_fwDropDue && !g_pkCommitting && g_fw.state != FW_RECEIVING && g_fw.state != FW_PULLING) {
+    xSemaphoreTake(g_fwMx, portMAX_DELAY);
+    if (g_fwDropDue && g_fw.state != FW_RECEIVING && g_fw.state != FW_PULLING) fwDropPack();
+    xSemaphoreGive(g_fwMx);
+  }
   if (!g_fwProving || millis() < FW_PROVE_MS) return;
   bool sd, net, heap;
   if (fwChecksPass(sd, net, heap)) {
@@ -462,6 +589,10 @@ static void nomadFirmwareRegister(AsyncWebServer &server) {
     d["total"] = g_fw.total;
     d["have"] = g_fw.accepted;
     d["written"] = g_fw.written;
+    d["interface"] = nomadInterfaceBuild();
+    const String pr = nomadPackResult();
+    if (pr.length()) d["pack"] = pr;
+    if (g_pkCommitting) d["installing"] = true;
     if (g_fw.error.length()) d["error"] = g_fw.error;
     if (g_fw.state == FW_READY) {
       JsonObject s = d.createNestedObject("ready");
@@ -552,6 +683,7 @@ static void nomadFirmwareRegister(AsyncWebServer &server) {
     if (xSemaphoreTake(g_fwMx, pdMS_TO_TICKS(2000)) != pdTRUE) { r->send(503, "application/json", "{\"error\":\"busy\"}"); return; }
     if (g_fw.ota) { esp_ota_abort(g_fw.ota); g_fw.ota = 0; }
     g_fw.state = FW_IDLE; g_fw.error = ""; g_fw.total = 0; g_fw.accepted = 0; g_fw.written = 0;
+    g_fwDropDue = true;
     xSemaphoreGive(g_fwMx);
     r->send(200, "application/json", "{\"state\":\"idle\"}");
   });

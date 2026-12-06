@@ -432,6 +432,10 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
           break;
         } else {
           _send_buffer_len = _send_buffer_offset = 0;  // consider buffer empty
+          if (_nomadEndPending) {   // NOMAD PATCH end_after_drain
+            _nomadEndPending = false;
+            _state = RESPONSE_END;
+          }
         }
         payloadlen += added_len;
       }
@@ -506,12 +510,32 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
       }
     } while (_send_buffer_len);  // go on till we have something in buffer pending to send
 
+    // NOMAD PATCH end_after_drain: the last piece sets RESPONSE_END as soon as it is read, and
+    // _finished() is true from then on. When the socket took only part of that piece (memory or
+    // queue limits under load), the next ack saw a finished reply and closed the connection, and
+    // the rest of the send buffer (up to 2,872 bytes) was never sent: the client got a reply cut
+    // short of its Content-Length (S3, 8 films + browsing, 3-11 covers/pages a run, every one
+    // short by under 2,872 bytes, 2026-12-02). The reply stays in RESPONSE_CONTENT until the
+    // buffer is in the socket.
+    if (_state == RESPONSE_END && _send_buffer_len) {
+      _state = RESPONSE_CONTENT;
+      _nomadEndPending = true;
+    }
+
     // execute sending whatever we have in sock buffs now
     request->client()->send();
     _writtenLength += payloadlen;
 #if ASYNCWEBSERVER_USE_CHUNK_INFLIGHT
-    _in_flight += payloadlen;
-    --_in_flight_credit;  // take a credit
+    // NOMAD PATCH credit_on_send: take a credit only for a pass that sent something. A pass whose
+    // fill answered "try again" (the card busy) or that the send gate held to 0 took one too, so
+    // a few of them left no credit and nothing in flight: no ack ever came to give one back,
+    // polls give none, and a reply past 64 KB (where the credit check starts) froze for good.
+    // Found on the P4 (a page under film load stopped 46 s and was closed short, 2026-12-01);
+    // the S3's send gate waits on purpose, so it can lose credits more often.
+    if (payloadlen) {
+      _in_flight += payloadlen;
+      if (_in_flight_credit) --_in_flight_credit;  // take a credit
+    }
 #endif
     if (_send_buffer_len == 0) {
       // buffer empty, we can release mem, otherwise need to keep it till next run (should not happen under normal conditions)

@@ -4,6 +4,13 @@
 // the game page.
 'use strict';
 
+// a fetch that gives up: a reply that never comes would stop the poll for good
+function mpTimedFetch(url, opts, ms) {
+  if (typeof AbortController === 'undefined') return fetch(url, opts);
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms || 10000);
+  return fetch(url, Object.assign({}, opts, { signal: ctl.signal })).finally(() => clearTimeout(t));
+}
+
 /* Firmware without /api/mp/* answers with the captive portal page (status 200),
    so a JSON parse failure means the routes are missing. */
 async function mpJson(r) {
@@ -107,8 +114,8 @@ const MP = {
       if (!this.room || this._stopped || this._gen !== gen || busy) return;   // one request at a time per poll()
       busy = true;
       try {
-        const r = await fetch(`/api/mp/state?code=${this.room.code}&since=${this._seen}`,
-          { cache: 'no-store' });
+        const r = await mpTimedFetch(`/api/mp/state?code=${this.room.code}&since=${this._seen}`,
+          { cache: 'no-store' }, 10000);
         if (r.status === 404) { onInfo && onInfo({ gone: true }); return; }
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const j = await r.json();

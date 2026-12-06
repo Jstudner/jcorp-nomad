@@ -15,6 +15,7 @@
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <esp_netif.h>
+#include "src/AsyncWebServer/ESPAsyncWebServer.h"
 
 static const int NOMAD_CAPTIVE_RELEASE_MAX = 8;   // the hotspots own station limit 
 struct NomadCaptiveRelease { uint8_t mac[6]; uint32_t ip; };
@@ -91,6 +92,57 @@ static bool nomadCaptiveSendAppleSuccess(AsyncWebServerRequest *request) {
   r->addHeader("Cache-Control", "no-cache, no-store");
   request->send(r);
   return true;
+}
+
+// --- Every connectivity check, on any OS ---------------------------------------------------
+// NomadDNS.cpp answers the checks' hostnames with our address, so a check arrives here under a
+// name that isn't ours (captive.apple.com, connectivitycheck.gstatic.com, www.msftconnecttest.com,
+// ...). All of them get a 302 to http://<our address>/?portal: every OS reads a redirect as "sign
+// in to this network" and opens its sign-in sheet there, at the address people should keep
+// (Android's "Continue anyway via browser" opens the browser at it too). A 200 with the page
+// would leave the sheet on the checker's hostname, where links, the release request and a copied
+// address all carry the wrong name. ?portal tells the page it was opened by a check.
+// Only a released Mac's Apple checks pass (above). Android can never pass (its second check is
+// HTTPS) and a half-passed check ("limited connectivity") would hide the sheet.
+
+// Nomad's own names, and any address typed as numbers (a bookmark, the screen, an old lease)
+static bool nomadCaptiveOwnHost(String host) {
+  const int colon = host.lastIndexOf(':');
+  if (colon > 0 && host.indexOf(']') < 0) host = host.substring(0, colon);
+  host.toLowerCase();
+  if (host.length() == 0 || host.startsWith("[")) return true;
+  bool dotted = true;
+  for (size_t i = 0; i < host.length() && dotted; i++) dotted = isdigit((unsigned char)host[i]) || host[i] == '.';
+  if (dotted) return true;
+  if (host.startsWith("www.")) host = host.substring(4);
+  return host == "nomad" || host == "nomad.local" || host == "nomad.lan" || host == "nomad.home";
+}
+
+static bool nomadCaptiveAppleProbePath(const String &url) {
+  return url == "/hotspot-detect.html" || url == "/library/test/success.html";
+}
+
+// a check's answer: Success for a released Mac's Apple check, otherwise the redirect
+static void nomadCaptiveAnswer(AsyncWebServerRequest *request) {
+  if (nomadCaptiveAppleProbePath(request->url()) && nomadCaptiveSendAppleSuccess(request)) return;
+  const String to = "http://" + WiFi.softAPIP().toString() + "/?portal";
+  AsyncWebServerResponse *r = request->beginResponse(302, "text/html", "<a href=\"" + to + "\">Nomad</a>");
+  if (!r) { request->redirect(to); return; }
+  r->addHeader("Location", to);
+  r->addHeader("Cache-Control", "no-store");
+  request->send(r);
+}
+
+// Server middleware, ahead of the guard: in the hotspot, any request under a name that isn't
+// Nomad's is a connectivity check (or a browser sent to one) and gets nomadCaptiveAnswer, whatever
+// route it would have hit. On a home network (WiFi Mode) the router owns DNS and this never acts.
+static bool (*g_captiveStaMode)() = nullptr;
+static void nomadCaptiveMiddleware(AsyncWebServerRequest *request, ArMiddlewareNext next) {
+  if (g_captiveStaMode && !g_captiveStaMode() && !nomadCaptiveOwnHost(request->host())) {
+    nomadCaptiveAnswer(request);
+    return;
+  }
+  next();
 }
 
 // once when the hotspot comes up, a station that leaves loses its release

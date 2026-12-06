@@ -330,6 +330,11 @@ struct Job {
   size_t len = 0;
   nzim::Clusters::Slot *slot = nullptr;
   uint8_t *copy = nullptr;            // ...or a copy of its own (then nothing is pinned)
+#if CONFIG_IDF_TARGET_ESP32S3
+  bool wantGz = false;                // the phone takes gzip
+  uint8_t *gz = nullptr;              // PACKED text, gzipped (frame script included), in PSRAM
+  size_t gzLen = 0;
+#endif
   uint32_t busySince = 0;            // first time every slot it could use was busy
   bool waited = false;
   // where it is, for the log when an answer is still waiting after a minute: 0 in the zim
@@ -345,6 +350,9 @@ struct Job {
       else { Msg m = {1, slot}; if (xQueueSend(g_uq, &m, pdMS_TO_TICKS(100)) != pdTRUE) Serial.println("[zim] unpin lost"); }
     }
     if (copy) { heap_caps_free(copy); s_copyBytes -= len; }
+#if CONFIG_IDF_TARGET_ESP32S3
+    if (gz) heap_caps_free(gz);
+#endif
     if (arc) arc->refs--;
   }
   void note(int c, const char *t, const String &x) { kind = NOTE; code = c; title = t; text = x; }
@@ -430,6 +438,21 @@ static AsyncWebServerResponse *build(AsyncWebServerRequest *req, const JobP &j) 
     case Job::PACKED: {
       String type = typeOf(j->ans.mime);
       bool isPage = type.startsWith("text/html") || type.indexOf("xhtml") >= 0;
+#if CONFIG_IDF_TARGET_ESP32S3
+      if (j->gz) {
+        JobP keep = j;
+        r = req->beginResponse(type, j->gzLen, [keep](uint8_t *buf, size_t maxLen, size_t index) -> size_t {
+          if (index >= keep->gzLen) return 0;
+          size_t n = keep->gzLen - index; if (n > maxLen) n = maxLen;
+          memcpy(buf, keep->gz + index, n);
+          return n;
+        });
+        r->addHeader("Content-Encoding", "gzip");
+        r->addHeader("Vary", "Accept-Encoding");
+        pageHeaders(r, j->host, isPage);
+        return r;
+      }
+#endif
       size_t at = isPage ? nzim::frameScriptAt(j->data, j->len) : (size_t)-1;
       size_t tag = at == (size_t)-1 ? 0 : sizeof(FRAME_TAG) - 1;
       JobP keep = j;
@@ -565,6 +588,69 @@ static void task(void *) {
   }
 }
 
+#if CONFIG_IDF_TARGET_ESP32S3
+// Text out of an archive (a Wikipedia page is 0.4-1.3 MB of HTML) is gzipped on the unzip task with
+// the ROM's deflate (NomadGzCache.h), frame script and all, so the phone gets a fraction of it over
+// the air. 6 probes, greedy (miniz level 2). On the P4: ten articles, 15 MB of HTML, 3.6 MB went
+// out, cold loads 0.46-0.93 s against 0.9-3.3 s plain, about 3 MB/s whatever the level. The S3
+// compresses at roughly half that, against air at roughly half the P4's: g_zimGz turns it off.
+static volatile bool g_zimGz = true;      // bench: /bench/zimgz?on=0|1
+static std::atomic<uint32_t> s_gzJobs{0};
+static uint64_t s_gzUs = 0, s_gzIn = 0, s_gzOut = 0;
+static tdefl_compressor *s_zd = nullptr;   // the unzip task's, kept (165 KB of PSRAM)
+static void gzipPacked(const JobP &j) {
+  String type = typeOf(j->ans.mime);
+  if (!(type.startsWith("text/") || type.indexOf("javascript") >= 0 || type.indexOf("json") >= 0 ||
+        type.indexOf("xml") >= 0 || type.indexOf("svg") >= 0)) return;
+  if (j->len < 2048) return;
+  if (!s_zd) s_zd = (tdefl_compressor *)heap_caps_malloc(sizeof(tdefl_compressor), MALLOC_CAP_SPIRAM);
+  if (!s_zd) return;
+  const bool isPage = type.startsWith("text/html") || type.indexOf("xhtml") >= 0;
+  const size_t at = isPage ? nzim::frameScriptAt(j->data, j->len) : (size_t)-1;
+  const size_t tag = at == (size_t)-1 ? 0 : sizeof(FRAME_TAG) - 1;
+  const uint64_t t0 = nowUs();
+  NomadGzOut out = {nullptr, 0, j->len / 4 + 1024, false};
+  out.buf = (uint8_t *)heap_caps_malloc(out.cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!out.buf) return;
+  static const uint8_t hdr[10] = {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3};
+  nomadGzPut(hdr, sizeof hdr, &out);
+  bool ok = tdefl_init(s_zd, nomadGzPut, &out, 6 | TDEFL_GREEDY_PARSING_FLAG) == TDEFL_STATUS_OKAY;
+  uint32_t crc = 0;
+  auto feed = [&](const uint8_t *p, size_t n, bool last) {
+    if (!ok) return;
+    crc = esp_rom_crc32_le(crc, p, n);
+    const tdefl_status st = tdefl_compress_buffer(s_zd, p, n, last ? TDEFL_FINISH : TDEFL_NO_FLUSH);
+    if (last ? st != TDEFL_STATUS_DONE : st != TDEFL_STATUS_OKAY) ok = false;
+  };
+  if (tag) {
+    feed(j->data, at, false);
+    feed((const uint8_t *)FRAME_TAG, tag, false);
+    feed(j->data + at, j->len - at, true);
+  } else {
+    feed(j->data, j->len, true);
+  }
+  if (ok && !out.failed) {
+    const uint32_t isize = (uint32_t)(j->len + tag);
+    const uint8_t tail[8] = {(uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24),
+                             (uint8_t)isize, (uint8_t)(isize >> 8), (uint8_t)(isize >> 16), (uint8_t)(isize >> 24)};
+    nomadGzPut(tail, sizeof tail, &out);
+  }
+  if (!ok || out.failed || out.len >= j->len) { heap_caps_free(out.buf); return; }
+  // give back what the doubling left over (review, 2026-12-02)
+  if (out.cap > out.len + 256) {
+    uint8_t *b = (uint8_t *)heap_caps_realloc(out.buf, out.len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (b) { out.buf = b; out.cap = out.len; }
+  }
+  j->gz = out.buf; j->gzLen = out.len;
+  // The gzipped reply never reads the unpacked bytes again: let go of the copy, or the pinned
+  // cluster, now rather than when the phone has the last byte (we are the unzip task).
+  if (j->copy) { heap_caps_free(j->copy); s_copyBytes -= j->len; j->copy = nullptr; }
+  else if (j->slot) { g_clusters->unpin(j->slot); j->slot = nullptr; }
+  j->data = nullptr;
+  s_gzJobs++; s_gzUs += nowUs() - t0; s_gzIn += j->len + tag; s_gzOut += out.len;
+}
+#endif
+
 // the unzip task: unpack. true: back in line (every slot it could use is still going out
 // to a phone, their unpins are in the queue ahead of it)
 static bool unpack(const JobP &j) {
@@ -608,6 +694,9 @@ static bool unpack(const JobP &j) {
       g_clusters->unpin(slot);
     }
   }
+#if CONFIG_IDF_TARGET_ESP32S3
+  if (j->wantGz) gzipPacked(j);
+#endif
   return false;
 }
 
@@ -675,6 +764,9 @@ static void onRequest(AsyncWebServerRequest *request) {
   }
   if (request->hasHeader("Range")) j->range = request->header("Range");
   j->host = request->host();
+#if CONFIG_IDF_TARGET_ESP32S3
+  j->wantGz = g_zimGz && request->hasHeader("Accept-Encoding") && request->header("Accept-Encoding").indexOf("gzip") >= 0;
+#endif
   Msg m = {0, new JobP(j)};
   if (xQueueSend(g_q, &m, 0) != pdTRUE) {
     delete (JobP *)m.p;
@@ -711,8 +803,15 @@ static void nomadZimRegister(AsyncWebServer &server) {
   // both below the network. Lookups are quick card reads, unpacking a 2 MB cluster is
   // CPU for a while, so it gets the other core from the lookups and the UI's loop()
   nomadCreateTask(zimsrv::task, "zim", 12288, nullptr, 3, &zimsrv::g_task, 1);
-  nomadCreateTask(zimsrv::unzipTask, "unzip", 12288, nullptr, 2, &zimsrv::g_utask, 0);
+  // 16 KB (a PSRAM stack): it also gzips text answers, and the ROM deflate keeps its Huffman tables on the stack
+  nomadCreateTask(zimsrv::unzipTask, "unzip", 16384, nullptr, 2, &zimsrv::g_utask, 0);
   server.on("/zimview/*", HTTP_GET | HTTP_HEAD, zimsrv::onRequest);
+#if NOMAD_BENCH && CONFIG_IDF_TARGET_ESP32S3
+  server.on("/bench/zimgz", HTTP_ANY, [](AsyncWebServerRequest *r) {
+    if (r->hasParam("on")) zimsrv::g_zimGz = r->getParam("on")->value().toInt() != 0;
+    r->send(200, "application/json", String("{\"on\":") + (zimsrv::g_zimGz ? "true" : "false") + "}");
+  });
+#endif
   server.on("/api/zimserve", HTTP_GET, [](AsyncWebServerRequest *r) {
     using namespace zimsrv;
     auto *c = g_clusters;
@@ -727,6 +826,10 @@ static void nomadZimRegister(AsyncWebServer &server) {
                ",\"dmaFree\":" + String((unsigned)streamDmaFree()) + ",\"dmaMin\":" + String((unsigned)s_dmaMin) +
                ",\"dmaWaits\":" + String((unsigned)s_dmaWaits) +
                ",\"unpackedKB\":" + String((unsigned)(c->outBytes / 1024)) + ",\"cardKB\":" + String((unsigned)(c->cardBytes / 1024)) +
+#if CONFIG_IDF_TARGET_ESP32S3
+               ",\"gzJobs\":" + String((unsigned)s_gzJobs) + ",\"gzMs\":" + String((unsigned)(s_gzUs / 1000)) +
+               ",\"gzInKB\":" + String((unsigned)(s_gzIn / 1024)) + ",\"gzOutKB\":" + String((unsigned)(s_gzOut / 1024)) +
+#endif
                ",\"psramFree\":" + String((unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)) +
                ",\"psramLargest\":" + String((unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)) + "}";
     AsyncWebServerResponse *res = r->beginResponse(200, "application/json", j);

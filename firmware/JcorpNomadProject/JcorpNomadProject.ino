@@ -1,5 +1,5 @@
 // Jcorp Nomad Backend - exFAT edition
-//<!-- Version 5.0 -->
+//<!-- Version 5.1 -->
 //
 // Board variant: set it in NomadScreen.h, NOT here.
 //
@@ -14,6 +14,7 @@
 #include <esp_netif.h>
 #include <esp_heap_caps.h>
 #include <AsyncTCP.h>
+extern "C" void nomadTcpPcbStats(uint32_t *now, uint32_t *peak, uint32_t *atCap, uint32_t *cap);  // src/lwip_nomad/memp.c
 #include "src/AsyncWebServer/ESPAsyncWebServer.h"   // vendored 3.12.1 with Nomad's request limits (README there)
 // Needs Async TCP 3.6.0 or newer from the library manager.
 #if !defined(ASYNCTCP_VERSION_NUM) || ASYNCTCP_VERSION_NUM < ASYNCTCP_VERSION_VAL(3, 6, 0)
@@ -156,18 +157,45 @@ static volatile uint32_t g_repliesGivenUp = 0;
 #define NOMAD_FILL_DMA_RESERVE (12 * 1024)   // eight downloads: 8 KB still lets 15-213 frame buffers a run fail, 12 KB none
 #endif
 static volatile uint32_t g_fillDmaReserve = NOMAD_FILL_DMA_RESERVE;
-static const size_t NOMAD_GATED_FLOOR = 12 * 1024;   // entry floor for any request while the gate is on
+#ifndef NOMAD_GATED_FLOOR
+#define NOMAD_GATED_FLOOR (12 * 1024)   // entry floor for any request while the gate is on
+#endif
+static volatile uint32_t g_gatedFloor = NOMAD_GATED_FLOOR;
 static volatile uint32_t g_fillMemWaits = 0;    // fills put off for memory
 static volatile uint32_t g_fillMemTrims = 0;    // fills made smaller for memory
 // The reserve alone is first come, first served: a reply woken by an ack takes what came
 // free before one waiting on its 500 ms poll, and one film can starve another. So each reply
 // also keeps no more than its share of a budget in flight (sent and not yet acked). Up to
 // three replies the share is the whole window.
+// S3 numbers from the 1/2/4/8-film matrix (2026-12-02): 64 KB with a 16 KB
+// share cap kept one to four films smooth with pages under 1 s, and eight films 7/8 smooth. The
+// old 20 KB held each of eight films to ~1 Mbit/s and stalled four of them.
 #ifndef NOMAD_FILL_BUDGET
-#define NOMAD_FILL_BUDGET (20 * 1024)   // S3, eight films: about what is left with the requests themselves counted
+#define NOMAD_FILL_BUDGET (64 * 1024)
 #endif
 static volatile uint32_t g_fillBudget = NOMAD_FILL_BUDGET;   // 0 = no shares
+// Most of the time one to four films play. Split evenly, a 64 KB budget gave one film all 64 KB,
+// far past what any film needs, and pages waited behind it. Each film's share is also held to
+// this much (0 = no cap): at eight films the budget is what binds, at one to four this does.
+#ifndef NOMAD_FILL_SHARE_MAX
+#define NOMAD_FILL_SHARE_MAX (16 * 1024)
+#endif
+static volatile uint32_t g_fillShareMax = NOMAD_FILL_SHARE_MAX;
 static volatile uint32_t g_fillShareWaits = 0;  // fills put off for their share
+// malloc() above this many bytes goes to PSRAM (the core's own rule is 4 KB). At 256 the S3
+// kept ~2-3 KB more internal memory free under load and refused fewer WiFi frames.
+#ifndef NOMAD_EXTMEM
+#if CONFIG_SPIRAM
+#define NOMAD_EXTMEM 256
+#else
+#define NOMAD_EXTMEM 0   // 0 = the core's own rule
+#endif
+#endif
+static inline void nomadExtmemDefault() {
+#if CONFIG_SPIRAM
+  heap_caps_malloc_extmem_enable(NOMAD_EXTMEM ? NOMAD_EXTMEM : CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL);
+#endif
+}
 static volatile uint32_t g_fillNudges = 0;     // single segments sent by replies with nothing in flight
 static const size_t NOMAD_SEG = 1436;           // CONFIG_LWIP_TCP_MSS
 #if NOMAD_BENCH
@@ -284,7 +312,15 @@ typedef std::shared_ptr<DeleteJob> DeleteJobP;
 #endif
 enum { HALF_INDEX_BUF = GLOBAL_INDEX_BUF / 2 };
 
-static char g_lineBuf[GLOBAL_INDEX_BUF];
+// Buffers that live for the whole run but are touched only now and then: in PSRAM, allocated by
+// nomadPsramBuffers() at the top of setup() (PSRAM joins the heap in initArduino, after global
+// constructors run, so a global initialiser would land in internal RAM). Internal RAM is what
+// the WiFi driver and the films run short of. Falls back to internal if PSRAM can't give it.
+static void *nomadPsramCalloc(size_t n, size_t size) {   // (no template: the .ino prototype pass mangles them)
+  void *p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p ? p : heap_caps_calloc(n, size, MALLOC_CAP_8BIT);
+}
+static char *g_lineBuf = nullptr;     // GLOBAL_INDEX_BUF bytes
 struct LvglMsg {
   StatusMsg s;
   bool show;
@@ -305,8 +341,8 @@ struct LvglLock {
 // Background tasks with stacks in PSRAM, to save internal RAM (about 190 KB of heap for
 // everything). The indexer, scans, boot coordinator and config writer don't touch DMA or
 // write flash, so PSRAM stacks are fine for them (SDMMC uses its own bounce buffer).
-// Tasks that drive SPI/LVGL or write NVS keep internal stacks: StreamingTask, UiTask,
-// loop, async_tcp.
+// Tasks that write NVS or flash keep internal stacks: UiTask, loop, async_tcp. StreamingTask
+// (LVGL and the panel's CPU-driven SPI) has a PSRAM stack of its own, made where it starts.
 //
 // A task made here must exit through nomadTaskExit(), never vTaskDelete(NULL). A WithCaps
 // task has to be deleted with vTaskDeleteWithCaps from another task, so it parks itself on
@@ -552,11 +588,7 @@ static const unsigned long STREAM_BUSY_QUIET_MS = 2000;
 // The floor only stops the 404s. It's low enough that a page full of cover art still loads.
 // The S3 doesn't have the ESP-Hosted panic and MEDIA_SLOTS bounds the worst case, so it
 // can go lower. A higher floor there stopped a third film from starting.
-#if CONFIG_IDF_TARGET_ESP32P4
-static const size_t STREAM_DMA_FLOOR = 48 * 1024;
-#else
 static const size_t STREAM_DMA_FLOOR = 24 * 1024;
-#endif
 static const size_t SMALL_FILE_DMA_FLOOR = 24 * 1024;   // covers and page assets through /media
 static const size_t CONTINUE_DMA_FLOOR = 12 * 1024;     // the next piece of a film already playing
 static inline size_t streamDmaFree() {
@@ -602,27 +634,36 @@ static inline size_t nomadMemAllow(size_t want, size_t inflight, volatile uint32
   waits++;
   return 0;
 }
-static inline size_t nomadInflight(size_t space) {
-  const size_t sndMax = NOMAD_MEDIA_SNDBUF ? NOMAD_MEDIA_SNDBUF : CONFIG_LWIP_TCP_SND_BUF_DEFAULT;
-  return sndMax > space ? sndMax - space : 0;
+// Bytes this connection has queued or sent and not had acked. Read from the connection, not
+// worked out from space: each one's send buffer is its own size (a film's share, or the core's
+// 5,744 B for pages), so space says nothing about what is still out.
+static inline size_t nomadInflight(AsyncClient *client) {
+  tcp_pcb *pcb = client ? client->pcb() : nullptr;
+  if (!pcb) return 0;
+  const uint32_t n = pcb->snd_lbb - pcb->lastack;
+  return n < 0x10000000u ? n : 0;
 }
 // Every reply the web library sends in pieces (pages, covers, lists, films) passes here first
 // (NOMAD PATCH nomad_send_gate). With no film playing, a page load's six connections alone
 // can take DMA memory down to 2.5 KB and drop frames.
-static size_t nomadSendGate(AsyncClient *, size_t space) {
-  return nomadMemAllow(space, nomadInflight(space), g_sendGateWaits);
+static size_t nomadSendGate(AsyncClient *client, size_t space) {
+  return nomadMemAllow(space, nomadInflight(client), g_sendGateWaits);
 }
 // A film fill: the memory rule, with its share of the budget on top (a film reply runs for
 // minutes, and first come first served lets one film take what another needs).
-static inline size_t nomadFillMemAllowance(size_t want, AsyncWebServerRequest *request) {
+static inline size_t nomadFillMemAllowance(size_t want, AsyncWebServerRequest *request, bool film = true) {
   if (!g_fillDmaReserve) return want;
   size_t inflight = 0;
-  if (request && request->client()) inflight = nomadInflight(request->client()->space());
+  if (request) inflight = nomadInflight(request->client());
   const size_t one = want < NOMAD_SEG ? want : NOMAD_SEG;
   size_t allow = want;
-  if (g_fillBudget) {
+  // A cover or page file through /media keeps only the memory rule: held to a film's share it
+  // paused 1-2 s mid-reply on the P4 (from the P4 work).
+  if (film && g_fillBudget) {
     const int n = inFlightMediaResponses > 1 ? inFlightMediaResponses : 1;
     size_t share = g_fillBudget / n;
+    if (g_fillShareMax && share > g_fillShareMax) share = g_fillShareMax;
+    share -= share % NOMAD_SEG;   // whole segments, as the send window
     if (share < 2 * NOMAD_SEG) share = 2 * NOMAD_SEG;
     if (inflight + NOMAD_SEG > share) {
       if (inflight) { g_fillShareWaits++; return 0; }
@@ -630,6 +671,96 @@ static inline size_t nomadFillMemAllowance(size_t want, AsyncWebServerRequest *r
     } else if (allow > share - inflight) { allow = share - inflight; g_fillMemTrims++; }
   }
   return nomadMemAllow(allow, inflight, g_fillMemWaits);
+}
+
+// Fast tail retransmit (from the P4 work): a page or a cover is a few segments in a 5,744-byte
+// window, and losing the last one leaves nothing to trigger a fast retransmit, so the reply waited
+// out lwIP's timer (it works in 500 ms ticks and settles at 1.0-1.5 s, 3 s before a connection's
+// first round trip). Every 100 ms, on lwIP's own thread, a small reply (at most a page window
+// unacked, open window, not a film, no retransmit yet) with no ack progress for g_nomadTailMs is
+// retransmitted now, as a tail loss probe would. On the P4 under 8 films it took browsing p95 from
+// 2.5/1.5 s to 1.3/0.95 s and requests over 2 s from 10/6 to 1/1. 0 = off (/bench/lwip?tail=).
+#include "lwip/priv/tcp_priv.h"
+#include "lwip/timeouts.h"
+#include "lwip/tcpip.h"
+#ifndef NOMAD_TAIL_MS
+#define NOMAD_TAIL_MS 300
+#endif
+static volatile int g_nomadTailMs = NOMAD_TAIL_MS;
+static volatile uint32_t g_tailRexmits = 0;
+struct NomadTailSeen { struct tcp_pcb *pcb; u16_t port; u32_t lastack; uint32_t since; uint8_t gen; };
+static NomadTailSeen s_tail[32];
+static uint8_t s_tailGen = 0;
+// AsyncTCP listens with a backlog of 5 (ASYNCTCP_LISTEN_BACKLOG, fixed in the library), and in
+// lwIP that caps connections still in their handshake: past five a new SYN is dropped without a
+// word and the client backs off 1, 3, 7, 15 s. On the P4 under 8 films (from the P4 work): connect
+// median 1.01 s -> 0.01 s, connects over 1 s 130 -> 16 of 240, failed connects 3 -> 0. The web
+// server's listener gets NOMAD_LISTEN_BACKLOG instead, set from lwIP's own thread.
+#ifndef NOMAD_LISTEN_BACKLOG
+#define NOMAD_LISTEN_BACKLOG 24
+#endif
+static volatile uint32_t g_handshakesMax = 0;   // most handshakes pending at once, sampled every 100 ms
+static volatile int g_listenBacklog = NOMAD_LISTEN_BACKLOG;   // bench: /bench/lwip?backlog=
+static void nomadListenBacklog() {
+  for (struct tcp_pcb_listen *l = tcp_listen_pcbs.listen_pcbs; l; l = l->next) {
+    if (l->local_port != 80) continue;
+    if (g_listenBacklog > 0 && l->backlog != g_listenBacklog) l->backlog = (u8_t)g_listenBacklog;
+    if (l->accepts_pending > g_handshakesMax) g_handshakesMax = l->accepts_pending;
+  }
+}
+static void nomadRtoTick(void *) {
+  const int tailMs = g_nomadTailMs;
+  const uint32_t now = millis();
+  nomadListenBacklog();
+  s_tailGen++;
+  for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+    if (tailMs <= 0 || !p->unacked || p->nrtx != 0) continue;
+    if (p->prio != TCP_PRIO_NORMAL || p->snd_wnd == 0) continue;   // a film (priority 65), or a closed window
+    if (!(p->state == ESTABLISHED || p->state == FIN_WAIT_1 || p->state == CLOSE_WAIT ||
+          p->state == CLOSING || p->state == LAST_ACK)) continue;
+    if (p->snd_lbb - p->lastack > 5744) continue;
+    NomadTailSeen *e = nullptr, *freeSlot = nullptr;
+    for (auto &t : s_tail) {
+      if (t.pcb == p && t.port == p->remote_port) { e = &t; break; }
+      if (!freeSlot && (t.pcb == nullptr || (uint8_t)(s_tailGen - t.gen) > 1)) freeSlot = &t;
+    }
+    if (!e) {
+      if (freeSlot) *freeSlot = {p, p->remote_port, p->lastack, now, s_tailGen};
+      continue;
+    }
+    e->gen = s_tailGen;
+    if (e->lastack != p->lastack) { e->lastack = p->lastack; e->since = now; continue; }
+    if (now - e->since >= (uint32_t)tailMs) { tcp_rexmit_rto(p); g_tailRexmits++; e->since = now; }
+  }
+  sys_timeout(100, nomadRtoTick, nullptr);
+}
+static void nomadRtoStart(void *) { sys_timeout(100, nomadRtoTick, nullptr); }
+// Frames between the hotspot and lwIP (from the P4 work): packets handed in and the ones lwIP's
+// input mailbox refused, frames handed out and the ones the WiFi driver refused. On the S3 a
+// refused frame (no internal DMA memory for its copy) stays unsent until TCP's timer.
+#include "lwip/netif.h"
+#include "esp_netif_net_stack.h"
+static netif_input_fn s_apInput = nullptr;
+static netif_linkoutput_fn s_apLinkOut = nullptr;
+static volatile uint32_t g_apRxPkts = 0, g_apRxDrops = 0, g_apTxFrames = 0, g_apTxRefused = 0;
+static err_t nomadApInput(struct pbuf *p, struct netif *n) {
+  const err_t e = s_apInput(p, n);
+  g_apRxPkts++;
+  if (e != ERR_OK) g_apRxDrops++;
+  return e;
+}
+static err_t nomadApLinkOut(struct netif *n, struct pbuf *p) {
+  const err_t e = s_apLinkOut(n, p);
+  g_apTxFrames++;
+  if (e != ERR_OK) g_apTxRefused++;
+  return e;
+}
+static void nomadApHook() {
+  esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+  struct netif *n = ap ? (struct netif *)esp_netif_get_netif_impl(ap) : nullptr;
+  if (!n) return;
+  if (n->input && n->input != nomadApInput) { s_apInput = n->input; n->input = nomadApInput; }
+  if (n->linkoutput && n->linkoutput != nomadApLinkOut) { s_apLinkOut = n->linkoutput; n->linkoutput = nomadApLinkOut; }
 }
 
 // Returns a slot index, or -1 when every slot is busy. *token gets the slot's start time,
@@ -779,7 +910,7 @@ struct MpRoom {
   unsigned long lastMs;
   uint32_t hostIp;              // the address that made it
 };
-static MpRoom mpRooms[MP_MAX_ROOMS];
+static MpRoom *mpRooms = nullptr;   // MP_MAX_ROOMS, in PSRAM (nomadPsramBuffers)
 SemaphoreHandle_t gameMutex = NULL;
 
 // Function declarations for task management
@@ -897,6 +1028,8 @@ struct AdminSettings {
   // old wildcard captive DNS (answer every lookup with Nomad's address).
   // off = only answer for Nomad, so phones keep using mobile data for the internet
   bool dnsCatchAll = false;
+  // the hotspot's channel: 1-11, or 0 = the quietest of 1, 6 and 11, found at start (~2 s slower)
+  int apChannel = 1;
 };
 
 AdminSettings settings;
@@ -1431,6 +1564,7 @@ static int indexReadsBack(const String &path, size_t headerLen, uint32_t lines, 
 }
 
 static bool writeNDIndexForDirLocked(const String &dirPath, const String &outFilename, bool force);
+static inline std::pair<int,int> chooseWorkBudget();
 
 bool writeNDIndexForDir(const String &dirPath, const String &outFilename, bool force) {
   // a full index of a big card is minutes: wait that long for a turn, then give up
@@ -1509,6 +1643,15 @@ static bool writeNDIndexForDirLocked(const String &dirPath, const String &outFil
   }
 
   Serial.printf("[Index] Recursion depth for '%s': %d\n", normPath.c_str(), maxDepth);
+  // How long the walk holds the card before letting web requests and films at it, from how busy
+  // Nomad is (chooseWorkBudget), looked at again at every pause. Idle (often the case right after
+  // USB mode, when the whole card is rescanned): 300 entries or 50 ms, then 1 ms. Every 5 entries
+  // and 10 ms whatever the load spent ~2 ms an entry asleep: 30 of the 41 s of a rescan of the
+  // 1 TB card's 11,700 entries.
+  int walkEvery = 5, walkPauseMs = 10, walkCount = 0;
+  uint32_t walkHeldAt = millis();
+  auto walkBudget = [&]() { auto b = chooseWorkBudget(); walkEvery = max(1, b.first); walkPauseMs = max(1, b.second); };
+  walkBudget();
   // Prepass: compute signature and total count
   uint64_t sig = 0xcbf29ce484222325ULL;
   unsigned long count = 0;
@@ -1588,11 +1731,17 @@ static bool writeNDIndexForDirLocked(const String &dirPath, const String &outFil
     }
 
     // Yield more frequently to prevent WDT and keep device responsive
-    if (++itemCount % 5 == 0) {
+    // the count runs across the whole walk, not per folder: a library of small folders (seasons,
+    // albums) would otherwise never let go of the card. And never more than 50 ms in one hold.
+    (void)itemCount;
+    if (++walkCount >= walkEvery || millis() - walkHeldAt >= 50) {
+      walkCount = 0;
     if (sdMutex) {
       xSemaphoreGive(sdMutex);
       mutexHeld = false;
-      vTaskDelay(pdMS_TO_TICKS(10));
+      vTaskDelay(pdMS_TO_TICKS(walkPauseMs));
+      walkBudget();
+      walkHeldAt = millis();
       if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
         Serial.printf("[Index] Lost mutex during prepass, aborting\n");
         abortIndex = true;
@@ -1815,11 +1964,17 @@ static bool writeNDIndexForDirLocked(const String &dirPath, const String &outFil
     e.close();
     }
 
-    if (++itemCount % 5 == 0) {
+    // the count runs across the whole walk, not per folder: a library of small folders (seasons,
+    // albums) would otherwise never let go of the card. And never more than 50 ms in one hold.
+    (void)itemCount;
+    if (++walkCount >= walkEvery || millis() - walkHeldAt >= 50) {
+      walkCount = 0;
     if (sdMutex) {
       xSemaphoreGive(sdMutex);
       mutexHeld = false;
-      vTaskDelay(pdMS_TO_TICKS(10));
+      vTaskDelay(pdMS_TO_TICKS(walkPauseMs));
+      walkBudget();
+      walkHeldAt = millis();
       if (xSemaphoreTake(sdMutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
         Serial.printf("[Index] Lost mutex during writepass, aborting\n");
         abortIndex = true;
@@ -2105,6 +2260,8 @@ bool loadSettings() {
   settings.staPassword = doc["staPassword"] | "";
   settings.staPersist = doc["staPersist"] | false;
   settings.dnsCatchAll = doc["dnsCatchAll"] | false;
+  settings.apChannel = doc["apChannel"] | 1;
+  if (settings.apChannel < 0 || settings.apChannel > 11) settings.apChannel = 1;
 
   return true;
 }
@@ -2422,6 +2579,7 @@ bool saveSettings(bool createOnly) {
   sdoc["staPassword"] = settings.staPassword;
   sdoc["staPersist"] = settings.staPersist;
   sdoc["dnsCatchAll"] = settings.dnsCatchAll;
+  sdoc["apChannel"] = settings.apChannel;
   String json;
   serializeJson(sdoc, json);
 
@@ -2456,6 +2614,7 @@ bool saveSettings(bool createOnly) {
   doc["staPassword"] = settings.staPassword;
   doc["staPersist"] = settings.staPersist;
   doc["dnsCatchAll"] = settings.dnsCatchAll;
+  doc["apChannel"] = settings.apChannel;
 
   bool success = serializeJson(doc, file) > 0;
   file.close();
@@ -2464,6 +2623,13 @@ bool saveSettings(bool createOnly) {
 
 #include "NomadAuth.h"   // the admin password, challenge sign-in, sessions (/auth/*)
 #include "NomadActivity.h"   // what is playing, for the admin Activity section, and stopping it
+
+// the long-lived buffers above, in PSRAM (see nomadPsramCalloc)
+static void nomadPsramBuffers() {
+  g_lineBuf = (char *)nomadPsramCalloc(GLOBAL_INDEX_BUF, 1);
+  mpRooms = (MpRoom *)nomadPsramCalloc(MP_MAX_ROOMS, sizeof(MpRoom));
+  nomadActAlloc();
+}
 static uint8_t g_prevRunHung = 0;   // set at start-up in NomadSupport.h: the run before was ended by the heartbeat (1 loop, 2 UI task)
 #include "NomadUsage.h"      // what got used: busiest moment, data sent, plays, pages (admin Overview)
 
@@ -3102,7 +3268,7 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   // With film fills held to their shares (nomadFillMemAllowance) a request needs less than
   // the floors above: 12 KB is room for its own objects and a first piece. At 24 KB a cover
   // or a new film is turned away for as long as a few films play.
-  if (g_fillDmaReserve && admitFloor > NOMAD_GATED_FLOOR) admitFloor = NOMAD_GATED_FLOOR;
+  if (g_fillDmaReserve && admitFloor > g_gatedFloor) admitFloor = g_gatedFloor;
   if (streamDmaFree() < admitFloor) {
     g_counts.busyMemory++;
     Serial.printf("[RangeHandler] DMA heap %u below floor, refusing: %s\n",
@@ -3137,40 +3303,44 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     request->send(busy);
   };
 
-  bool fileExists = SD_MMC.exists(filePath);
-  if (!fileExists) {
-    // exists() also answers false when the lookup couldn't get a DMA bounce buffer,
-    // which happens under load. Ask once more before believing it, a failed allocation
-    // usually works on the next try.
-    fileExists = SD_MMC.exists(filePath);
-    if (fileExists) {
-      Serial.printf("[RangeHandler] Lookup failed once then succeeded: %s\n", filePath.c_str());
-    }
-  }
-
-  if (!fileExists && cardErrs() != errsBefore) { cardTrouble("lookup"); return; }
-  if (!fileExists) {
-    releaseSd();
-    // Below the floor a failed lookup is probably memory, not a missing file. A 404 would
-    // tell the client to stop asking for something that's still there.
-    if (streamDmaFree() < admitFloor) {
-      g_counts.busyMemory++;
-      Serial.printf("[RangeHandler] Lookup failed under memory pressure (%u free): %s\n",
-                    (unsigned)streamDmaFree(), filePath.c_str());
-      nomadBusyReply(request, "text/plain", "Server busy - retry shortly");
-      return;
-    }
-    Serial.printf("[RangeHandler] File not found: %s\n", filePath.c_str());
-    request->send(404, "text/plain", "File not found");
-    return;
-  }
-
   // 64-bit stat: fs::File::size() wraps at 4 GB, which would reject every range past it.
   uint64_t fileSize = 0;
   time_t fileMtime = 0;
   SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);   // 0 for a folder or a missing file
   if (fileSize == 0) SD_MMC.fileStat64(filePath.c_str(), fileSize, fileMtime);   // once more: a read error also reads as 0
   if (fileSize == 0 && cardErrs() != errsBefore) { cardTrouble("size read"); return; }
+  // A file with a size is there: the separate exists() lookups (a second and third walk of the
+  // path for every cover, seek and film piece) are only for an answer of 0, which is a missing
+  // file, a folder or an empty file.
+  if (fileSize == 0) {
+    bool fileExists = SD_MMC.exists(filePath);
+    if (!fileExists) {
+      // exists() also answers false when the lookup couldn't get a DMA bounce buffer,
+      // which happens under load. Ask once more before believing it, a failed allocation
+      // usually works on the next try.
+      fileExists = SD_MMC.exists(filePath);
+      if (fileExists) {
+        Serial.printf("[RangeHandler] Lookup failed once then succeeded: %s\n", filePath.c_str());
+      }
+    }
+
+    if (!fileExists && cardErrs() != errsBefore) { cardTrouble("lookup"); return; }
+    if (!fileExists) {
+      releaseSd();
+      // Below the floor a failed lookup is probably memory, not a missing file. A 404 would
+      // tell the client to stop asking for something that's still there.
+      if (streamDmaFree() < admitFloor) {
+        g_counts.busyMemory++;
+        Serial.printf("[RangeHandler] Lookup failed under memory pressure (%u free): %s\n",
+                      (unsigned)streamDmaFree(), filePath.c_str());
+        nomadBusyReply(request, "text/plain", "Server busy - retry shortly");
+        return;
+      }
+      Serial.printf("[RangeHandler] File not found: %s\n", filePath.c_str());
+      request->send(404, "text/plain", "File not found");
+      return;
+    }
+  }
   const String etag = nomadEtag(fileMtime, fileSize);
 
   if (fileSize == 0) {
@@ -3490,11 +3660,18 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
   const uint64_t lastByte = endByte;
   const String streamFilePath = filePath;
   auto stalledSince = std::make_shared<uint32_t>(0);
+  // Covers and page files skip the film share (held to it they paused mid-reply); anything big
+  // keeps it: a download or a whole comic next to four films took the DMA the films needed
+  // (review, 2026-12-02).
+  const bool fillShared = admitTimed || contentLength > 512u * 1024u;
 
   AsyncWebServerResponse *response = request->beginResponse(
     mimeType,
     contentLength,
-    [streamId, streamPos, lastByte, streamFilePath, raCache, request, stalledSince](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+    [streamId, streamPos, lastByte, streamFilePath, raCache, request, stalledSince, fillShared](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+      // The reply's head has gone out by the first fill, and nothing after reads the request's
+      // headers (User-Agent, Referer, ...): ~1 KB of internal RAM per viewer for the whole film.
+      if (index == 0) request->removeHeaders();
       // nothing to send this time: ask again, until that has gone on too long (nomadFillStalled)
       auto again = [&]() -> size_t {
         return nomadFillStalled(*stalledSince, request, streamFilePath.c_str()) ? 0 : RESPONSE_TRY_AGAIN;
@@ -3549,9 +3726,10 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
       size_t toRead = maxLen;
       if (toRead > 16384) toRead = 16384;
       // leave the WiFi driver room to buffer the frames (g_fillDmaReserve)
-      toRead = nomadFillMemAllowance(toRead, request);
+      toRead = nomadFillMemAllowance(toRead, request, fillShared);
       if (!toRead) {
         xSemaphoreGive(streamingFilesMutex);
+        *stalledSince = 0;   // and an earlier busy card must not count across this wait (review, 2026-12-02)
         return RESPONSE_TRY_AGAIN;   // memory comes back as frames go out; not a stalled card
       }
 
@@ -3663,8 +3841,16 @@ void handleRangeRequest(AsyncWebServerRequest *request) {
     const int films = inFlightMediaResponses > 0 ? inFlightMediaResponses : 1;
     uint32_t share = (40u * 1024u) / (uint32_t)films;
     if (share > NOMAD_MEDIA_SNDBUF) share = NOMAD_MEDIA_SNDBUF;
+    // whole segments: Nagle is off, so each time the window filled, the part segment left over
+    // went out as a short frame of its own, one of the driver's 32 transmit buffers for ~100 bytes
+    share -= share % NOMAD_SEG;
     nomadRaiseSndBuf(request, share > 5744 ? share : 0);
   }
+  // A film's connection is marked with lwIP priority 65 (one above normal): the fast tail
+  // retransmit leaves it alone (a paused player closes its window, nothing is lost), and lwIP
+  // never picks it to free a connection slot (tcp_kill_prio takes lower priorities only).
+  // nomadPcbSet takes the core lock: without it the S3 core aborts (review, 2026-12-02).
+  if (admitTimed) nomadPcbSet(request, 0, 0, TCP_PRIO_NORMAL + 1);
   request->send(response);
 }
 void handleListFiles(AsyncWebServerRequest *request) {
@@ -5053,10 +5239,10 @@ bool scanSDCardUsage() {
           sendRing();
         }
 
-        if ((walked - lastSavedBytes) > (32ULL * 1024ULL * 1024ULL)) {
-          saveSdUsageToFile(cachedTotalBytes, walked, millis());
-          lastSavedBytes = walked;
-        }
+        // no save part way: it rewrote the usage file every 32 MB walked (thousands of writes on
+        // a full card), and a scan cut short left a part figure that upload checks trusted. The
+        // save at the end of the walk is the one that counts.
+        (void)lastSavedBytes;
       }
 
       if ((millis() - lastYield) > tickBudgetMs) {
@@ -5242,7 +5428,6 @@ const char* UNICAST_HOSTNAME = "nomad.lan";
 // before the interface goes away.
 static bool g_mdnsRunning = false;
 static bool g_dnsOffered = false;
-static bool g_captivePortalUri = false;
 
 void stopNomadMDNS() {
   if (!g_mdnsRunning) return;
@@ -5344,12 +5529,11 @@ void apAdvertiseDns() {
                 eOpt == ESP_OK ? "ok" : esp_err_to_name(eOpt),
                 eGet == ESP_OK ? "ok" : esp_err_to_name(eGet), back);
 
-  // no DHCP option 114 (RFC 8910)! it has to name a captive portal API that answers
-  // application/captive+json, over HTTPS for apple, and the core's
+  // No DHCP option 114 (RFC 8910). It has to name a captive portal API that answers
+  // application/captive+json, over HTTPS for Apple, and the core's
   // WiFi.AP.enableDhcpCaptivePortal() names http://<our address>, which sends the HTML
-  // landing page. a client that trusts it gets a status it can't read so thhen probe
-  // hostnames (NomadDNS.cpp) open the sign in window on every os without it
-  g_captivePortalUri = false;
+  // landing page: a client that trusts it gets a status it can't read. The checks' hostnames
+  // (NomadDNS.cpp, NomadCaptive.h) open the sign-in sheet on every OS without it.
 }
 
 // WiFi Mode (join an existing network).
@@ -5436,6 +5620,41 @@ static void nomadHotspotThisPowerCycle(const char *why, const char *title, const
   nomadRequestPower(NOMAD_PWR_RESTART, 2000);
 }
 
+// The hotspot's channel (settings.apChannel). Fixed at 1 it can land under a busy network: on
+// On the bench (2026-12-02) channel 1 was quiet and moved 10 Mbit/s at 20 MHz, channel 6, under
+// busy access points, 4.9 Mbit/s and played 1 of 4 films. Auto (0) listens once at start
+// (~2 s) and takes the quietest of 1, 6 and 11: each network heard counts against every channel it
+// overlaps, weighted by how loud it is. A tie keeps 1.
+static uint8_t g_apChannel = 1;
+static String g_apChannelWhy = "";   // /api/health: the scores behind an Auto choice
+static uint8_t nomadPickChannel() {
+  g_apChannelWhy = "";
+  if (settings.apChannel >= 1 && settings.apChannel <= 11) return (uint8_t)settings.apChannel;
+  if (settings.apChannel != 0) return 1;
+  statusNow(SI_WIFI, ST_WORK, "Finding a channel");
+  WiFi.mode(WIFI_STA);
+  const int n = WiFi.scanNetworks(false, true, false, 120);   // blocking, hidden networks too, 120 ms a channel
+  static const uint8_t cand[3] = {1, 6, 11};
+  float score[3] = {0, 0, 0};
+  for (int i = 0; i < n; i++) {
+    const int ch = WiFi.channel(i), rssi = WiFi.RSSI(i);
+    const float loud = rssi > -95 ? (float)(rssi + 95) : 0.0f;   // dB above the noise
+    for (int c = 0; c < 3; c++) {
+      const int d = abs(ch - cand[c]);
+      if (d < 5) score[c] += loud * (5 - d) / 5.0f;               // full on its own channel, less as they part
+    }
+  }
+  WiFi.scanDelete();
+  int best = 0;
+  for (int c = 1; c < 3; c++) if (score[c] < score[best] - 3.0f) best = c;   // 3 dB of slack before leaving 1
+  char why[96];
+  snprintf(why, sizeof why, "{\"heard\":%d,\"1\":%.0f,\"6\":%.0f,\"11\":%.0f}", n < 0 ? 0 : n, score[0], score[1], score[2]);
+  g_apChannelWhy = why;
+  Serial.printf("[AP] channel %u, scores %s\n", cand[best], why);
+  statusNow(SI_LOGO, ST_WORK, "Starting", nullptr, 45);
+  return cand[best];
+}
+
 void startNetwork() {
   bool staOnce = get_sta_once_flag();
   esp_reset_reason_t rr = esp_reset_reason();
@@ -5467,12 +5686,14 @@ void startNetwork() {
     }
     g_staMode = false;
     webLogf("info", "Starting WiFi Access Point with SSID: '%s'", settings.wifiSSID.c_str());
+    g_apChannel = nomadPickChannel();
     WiFi.mode(WIFI_AP);
-    if (!WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), 1, 0, MAX_CLIENTS)) {
+    webLogf("info", "Hotspot on channel %u%s", (unsigned)g_apChannel, settings.apChannel == 0 ? " (auto)" : "");
+    if (!WiFi.softAP(settings.wifiSSID.c_str(), settings.wifiPassword.c_str(), g_apChannel, 0, MAX_CLIENTS)) {
       // refused: a hotspot under the default name beats none
       Serial.println("[AP] softAP refused the saved name or password, starting with the defaults");
       g_settingsBootNote = "The hotspot would not start with the saved name and password. The defaults are in use.";
-      WiFi.softAP("Jcorp_Nomad", "password", 1, 0, MAX_CLIENTS);
+      WiFi.softAP("Jcorp_Nomad", "password", g_apChannel, 0, MAX_CLIENTS);
     }
     {
       // Read back what the driver actually accepted rather than trusting the request.
@@ -5484,6 +5705,11 @@ void startNetwork() {
       }
     }
     ensureApDhcpServer("boot-initial");  // make sure clients get a lease, not APIPA (issue #126)
+    {
+      static bool rtoStarted = false;    // the fast tail retransmit (nomadRtoTick), once
+      if (!rtoStarted) rtoStarted = tcpip_callback(nomadRtoStart, nullptr) == ERR_OK;
+    }
+    nomadApHook();                       // hotspot frame counters
 #if NOMAD_AP_HT20
     // The softAP defaults to 40 MHz, which on channel 1 also covers 5-6 where most
     // neighbours sit, and phones mostly refuse 40 MHz on 2.4 GHz anyway.
@@ -5505,8 +5731,8 @@ void startNetwork() {
     Serial.printf("[BOOT] hotspot up at %lu ms\n", (unsigned long)millis());
     startNomadMDNS();
   }
-  webLogf("info", "Device also reachable at http://%s/ and, where multicast works, http://%s.local/",
-          UNICAST_HOSTNAME, MDNS_HOSTNAME);
+  webLogf("info", "Device also reachable at http://%s.local/ and http://%s/",
+          MDNS_HOSTNAME, UNICAST_HOSTNAME);
 
   // DLNA discovery. The HTTP routes are registered with the rest of the server.
   // This binds the SSDP multicast listener on whichever netif just came up.
@@ -5681,9 +5907,11 @@ void indexWorkerTask(void *param) {
         char where[48];
         statusTopFolder(where, sizeof(where), bucket);
         lvglSendStatus(SI_FOLDER, ST_WORK, "Indexing", where, progressPercent, SF_KEEP_PLUGGED, nullptr, "0");
-        vTaskDelay(pdMS_TO_TICKS(300));
-
         auto [batch, pauseMs] = chooseWorkBudget();
+        // idle or one device on Nomad (a rescan after USB mode, usually): no long gaps between
+        // folders, which were 0.8 s each, ~11 s of a 14-folder rescan
+        const bool walkIdle = batch >= 150;
+        vTaskDelay(pdMS_TO_TICKS(walkIdle ? 20 : 300));
 
         Serial.printf("[IndexWorker] Processing bucket=%s (batch=%d pause=%dms, heap=%u)\n",
                       bucket.c_str(), batch, pauseMs, ESP.getFreeHeap());
@@ -5693,7 +5921,7 @@ void indexWorkerTask(void *param) {
 
         // Extended yield between buckets to prevent watchdog and allow background tasks
         Serial.printf("[IndexWorker] Bucket complete, yielding (heap=%u)\n", ESP.getFreeHeap());
-        vTaskDelay(pdMS_TO_TICKS(500));
+        vTaskDelay(pdMS_TO_TICKS(walkIdle ? 20 : 500));
 
         // Process queued items after each bucket
         IndexBuildArgs *msg = nullptr;
@@ -6197,6 +6425,7 @@ String getMimeType(const String &path) {
 // test is equality. The body is read by NomadPageBody.h.
 // gzSibling: send filePath + ".gz" as filePath, with Content-Encoding: gzip.
 #include "NomadPageBody.h"
+#include "NomadGzCache.h"   // gzipped indexes in PSRAM, made with the ROM deflate
 static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, const String &mime,
                        const char *cacheControl, bool cors = false, bool gzSibling = false) {
     if (mime == "text/html") {
@@ -6227,6 +6456,13 @@ static void sendSdFile(AsyncWebServerRequest *request, const String &filePath, c
         if (cors) r->addHeader("Access-Control-Allow-Origin", "*");
         request->send(r);
         return;
+    }
+    // Pages, scripts and styles go out gzipped once a copy exists (NomadGzCache.h, from the P4 work:
+    // a phone's first visit is menu.html, master.css and nomad-utils.js, 184 KB plain; on the P4
+    // the 14 main interface files went from 785 KB to 239 KB)
+    if (!gzSibling && size >= 1024 && size <= 1024u * 1024u &&
+        (mime.startsWith("text/") || mime.indexOf("javascript") >= 0 || mime.indexOf("json") >= 0 || mime.indexOf("svg") >= 0)) {
+      if (nomadGzServe(request, cardPath, etag, mime.c_str(), cacheControl, cors)) { usageNoteSent(size); return; }
     }
     // a whole-file reply's length is a size_t: a 4 GB file in /Files goes the way films do
     if (size >= 0xFFFFFFFFull && !gzSibling) {
@@ -6282,6 +6518,26 @@ static const char *nomadCacheFor(const String &path, const String &mime) {
     return "public, max-age=600";
 }
 
+// A script or stylesheet asked for with ?v=: the card's pages carry each one's content hash there
+// (checked before a release), so that URL always means the same bytes and
+// the browser keeps it for good. A changed file comes with a new tag in the page that loads it, and
+// pages themselves are always checked (no-cache). Without the tag the rules above apply.
+// True from the start of a pack commit until one finishes with every file in (NomadPack.h). The
+// files go in one at a time, so meanwhile a new page can be served next to an old script.
+static volatile bool g_pkUnsettled = false;
+// A script or stylesheet asked for with ?v=<10 hex digits> (the file's content hash) is kept for good. Not while an update is still going in: the new tag could get
+// the old file. Any other ?v= (5.0's hand tags such as ?v=52) is checked like an untagged file.
+static const char *nomadCacheFor(AsyncWebServerRequest *request, const String &path, const String &mime) {
+    const bool code = path.endsWith(".js") || path.endsWith(".css") || path.endsWith(".mjs");
+    if (code && mime != "text/html" && !g_pkUnsettled && request->hasParam("v")) {
+        const String &v = request->getParam("v")->value();
+        bool hash = v.length() == 10;
+        for (size_t i = 0; hash && i < 10; i++) hash = isdigit((unsigned char)v[i]) || (v[i] >= 'a' && v[i] <= 'f');
+        if (hash) return "public, max-age=31536000, immutable";
+    }
+    return nomadCacheFor(path, mime);
+}
+
 void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) {
     String mime = getMimeType(filePath);
     sendSdFile(request, filePath, mime, nomadCacheFor(filePath, mime));
@@ -6297,6 +6553,7 @@ void serveProtectedFile(AsyncWebServerRequest *request, const String& filePath) 
 #include "NomadUpdate.h"   // interface updates over the internet, from the admin panel
 #include "NomadHealth.h"   // Check videos: headers only, results for admin and the file browser
 #include "NomadStorageHealth.h"   // the card: who made it, read errors since boot, a quick read check
+#include "NomadPack.h"       // the interface files a firmware update brings with it
 #include "NomadFirmware.h"   // new firmware over the air or from a file, checked, with a way back
 #include "NomadSupport.h"    // safe mode after repeated crashes, and the support file's build/crash part
 #include "NomadParty.h"      // watch together: a host, a code, everyone at the same moment, and voting
@@ -6483,6 +6740,8 @@ static String nomadUploadTarget(AsyncWebServerRequest *request, const String &fi
 void setup() {
     Serial.begin(115200);
     delay(100);
+    nomadExtmemDefault();  // which mallocs go to PSRAM, before anything else allocates
+    nomadPsramBuffers();
     nomadFirmwareBoot();   // new firmware proving itself, or the result of going back
     nomadSafeBoot();       // count crash restarts, safe mode at three in a row, read the stored crash
     Serial.println("=== Booting Nomad (debug) ===");
@@ -6505,6 +6764,15 @@ void setup() {
     }
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
 
+    // A start after USB mode by any other way (a crash, the watchdog, older firmware) can find
+    // the USB pins still on the OTG controller: give them back to the built-in serial/JTAG port,
+    // or nothing can flash or log over USB until the board loses power (usb_mode.cpp).
+    // Only where Serial is that built-in port (USB Mode "Hardware CDC and JTAG", the release build);
+    // a TinyUSB build with CDC on boot has its own USB up already and must keep the pins.
+#if ARDUINO_USB_MODE
+    if (get_boot_mode() != USB_MODE)
+      CLEAR_PERI_REG_MASK(RTC_CNTL_USB_CONF_REG, (RTC_CNTL_SW_HW_USB_PHY_SEL | RTC_CNTL_SW_USB_PHY_SEL | RTC_CNTL_USB_PAD_ENABLE));
+#endif
     if (get_boot_mode() == USB_MODE) {
       clear_boot_mode();    // next boot will go back to MEDIA
       // disk first, display second: the host starts mounting the moment the
@@ -6572,7 +6840,11 @@ Serial.println("SD Card initialized successfully!");
 
     webLogf("success", "SD Card initialized successfully - %s, %s, Size: %.1f GB", NomadSD.fsTypeName(), g_sdModeDesc, (float)SD_MMC.cardSize() / (1024.0 * 1024.0 * 1024.0));
 
-    refreshCachedTotalsFromStat();
+    // exFAT counts its free space by walking the allocation bitmap: ~0.5 s on a 1 TB card, all of
+    // it before the hotspot. Here only the size; the used figure comes from the saved snapshot just
+    // below and the storage monitor counts it once the server is up. FAT32's count is cheap.
+    if (SD_MMC.isExFat()) cachedTotalBytes = SD_MMC.totalBytes();
+    else refreshCachedTotalsFromStat();
 
     // --- create queue + SD mutex BEFORE starting index worker (single creation) ---
     // Update SD card switch indicator
@@ -6663,6 +6935,7 @@ Serial.println("SD Card initialized successfully!");
     }
     // anything a cut left half replaced goes back before it is read (settings does its own)
     nomadUpdateRecover();   // an interface update the power cut part way through
+    nomadPackBoot(g_fwProving);   // interface files a kept firmware brought, if a power cut beat them in
     nomadRestoreConfigFile(UI_CONFIG_PATH);
     nomadRestoreConfigFile(USAGE_PATH);
     nomadRestoreConfigFile(AUTH_SESSIONS_PATH);
@@ -6868,7 +7141,6 @@ Serial.println("SD Card initialized successfully!");
       j += ",\"mdnsName\":\"" + String(MDNS_HOSTNAME) + ".local\"";
       j += ",\"unicastName\":\"" + String(UNICAST_HOSTNAME) + "\"";
       j += ",\"dnsOffered\":" + String(g_dnsOffered ? "true" : "false");
-      j += ",\"captivePortalUri\":" + String(g_captivePortalUri ? "true" : "false");
       j += ",\"dnsCatchAll\":" + String(settings.dnsCatchAll ? "true" : "false");
       j += ",\"dnsQueries\":" + String((unsigned long)q);
       j += ",\"dnsAnswered\":" + String((unsigned long)a);
@@ -6985,7 +7257,7 @@ Serial.println("SD Card initialized successfully!");
       // CORS headers stay on for the libraries that fetch their own files (PDF.js
       // worker, wasm).
       const String assetMime = mimeForPath(url);
-      sendSdFile(request, url, assetMime, nomadCacheFor(url, assetMime), true);
+      sendSdFile(request, url, assetMime, nomadCacheFor(request, url, assetMime), true);
     });
 
     // CORS preflight for /assets/*
@@ -6998,12 +7270,41 @@ Serial.println("SD Card initialized successfully!");
       request->send(r);
     });
 
-    // Captive triggers for Apple & Android devices. no-cache: a cached copy
-    // of the portal page is how phones keep showing a stale landing screen
-    server.on("/hotspot-detect.html", HTTP_GET, [](AsyncWebServerRequest *request) {
-        if (nomadCaptiveSendAppleSuccess(request)) return;   // a Mac that chose to use Nomad
-        Serial.println("Apple captive portal request detected, serving appleindex.html");
-        nomadSendCardFile(request, "/appleindex.html", "text/html", "no-cache");
+    // The connectivity checks' paths. In the hotspot a check arrives under the checker's own
+    // hostname and the captive middleware (NomadCaptive.h) answers it before any route; these
+    // catch one asked by our address. On a home network (WiFi Mode) they serve the landing page
+    // as before.
+    {
+      static const struct { const char *path; bool apple; } kProbePaths[] = {
+        { "/hotspot-detect.html", true },         // apple
+        { "/library/test/success.html", true },   // apple, the older probe set
+        { "/generate_204", false },               // android, chromeos, firefox (new)
+        { "/connecttest.txt", false },            // windows NCSI
+        { "/ncsi.txt", false },                   // windows NCSI (legacy)
+        { "/success.txt", false },                // firefox detectportal
+        { "/canonical.html", false },             // ubuntu connectivity-check
+        { "/check_network_status.txt", false },   // gnome + kde
+        { "/static/hotspot.txt", false },         // fedora
+        { "/kindle-wifi/wifistub.html", false },  // kindle
+      };
+      for (const auto &p : kProbePaths) {
+        const char *page = p.apple ? "/appleindex.html" : "/index.html";
+        server.on(p.path, HTTP_GET, [page](AsyncWebServerRequest *request) {
+          if (!g_staMode) { nomadCaptiveAnswer(request); return; }
+          nomadSendCardFile(request, page, "text/html", "no-cache");
+        });
+      }
+    }
+    // The landing page asks before it offers the Mac button: an older firmware has no such
+    // route (404) and the page keeps its steps. released: this device's Apple checks pass.
+    server.on("/captive/status", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (g_staMode) { request->send(404, "application/json", "{\"error\":\"Not found\"}"); return; }
+        const bool rel = nomadCaptiveIsReleased(nomadCaptiveClientIp(request));
+        AsyncWebServerResponse *r = request->beginResponse(200, "application/json",
+            String("{\"release\":true,\"released\":") + (rel ? "true" : "false") + "}");
+        if (!r) { request->send(503); return; }
+        r->addHeader("Cache-Control", "no-store");
+        request->send(r);
     });
     // The Mac sign-in page's "Use Nomad on this Mac": its Apple checks pass from now on,
     // so the window offers Done and the Mac stays on the hotspot (NomadCaptive.h).
@@ -7019,35 +7320,6 @@ Serial.println("SD Card initialized successfully!");
         r->addHeader("Cache-Control", "no-store");
         request->send(r);
     });
-
-    server.on("/generate_204", HTTP_GET, [](AsyncWebServerRequest *request) {
-        Serial.println("Android/NORMAL captive portal request detected, serving index.html");
-        nomadSendCardFile(request, "/index.html", "text/html", "no-cache");
-    });
-    // the rest of the OS/browser connectivity probe paths. serving the portal page
-    // instead of the expected token is what flips each one into "sign in to network".
-    // extension-less probes (/gen_204, /nm, /mobile/status.php ...) already land on
-    // the portal via onNotFound, these dotted ones would 404 as file lookups.
-    {
-      static const struct { const char *path; bool apple; } kProbePaths[] = {
-        { "/connecttest.txt", false },            // windows NCSI
-        { "/ncsi.txt", false },                   // windows NCSI (legacy)
-        { "/success.txt", false },                // firefox detectportal
-        { "/canonical.html", false },             // ubuntu connectivity-check
-        { "/check_network_status.txt", false },   // gnome + kde
-        { "/static/hotspot.txt", false },         // fedora
-        { "/kindle-wifi/wifistub.html", false },  // kindle
-        { "/library/test/success.html", true },   // old-iOS probe set
-      };
-      for (const auto &p : kProbePaths) {
-        const char *page = p.apple ? "/appleindex.html" : "/index.html";
-        const bool apple = p.apple;
-        server.on(p.path, HTTP_GET, [page, apple](AsyncWebServerRequest *request) {
-          if (apple && nomadCaptiveSendAppleSuccess(request)) return;
-          nomadSendCardFile(request, page, "text/html", "no-cache");
-        });
-      }
-    }
     server.on("/listfiles", HTTP_GET, handleListFiles);
     // Protected HTML page routes, both as "/name.html" and as a short "/name" alias.
     {
@@ -7144,7 +7416,7 @@ Serial.println("SD Card initialized successfully!");
             // table. Otherwise those reach the browser as text/plain and download.
             const bool userBucket = filePath.startsWith("/Gallery/") || filePath.startsWith("/Files/");
             String mime = userBucket ? mimeForPath(filePath) : getMimeType(filePath);
-            sendSdFile(request, filePath, mime, nomadCacheFor(filePath, mime));
+            sendSdFile(request, filePath, mime, nomadCacheFor(request, filePath, mime));
             return;
         }
 
@@ -7581,6 +7853,7 @@ server.on("/settings", HTTP_GET, [](AsyncWebServerRequest *request){
   doc["screenQr"] = settings.screenQr;
   doc["dlnaEnabled"] = settings.dlnaEnabled;
   doc["dnsCatchAll"] = settings.dnsCatchAll;
+  doc["apChannel"] = settings.apChannel;
 
   String json;
   serializeJson(doc, json);
@@ -7630,6 +7903,10 @@ server.on("/settings", HTTP_POST, [](AsyncWebServerRequest *request){
   if (doc.containsKey("dlnaEnabled")) {
     settings.dlnaEnabled = doc["dlnaEnabled"].as<bool>();
     dlnaSetEnabled(settings.dlnaEnabled);
+  }
+  if (doc.containsKey("apChannel")) {   // at the next start
+    const int ch = doc["apChannel"].as<int>();
+    if (ch >= 0 && ch <= 11) settings.apChannel = ch;
   }
   if (doc.containsKey("dnsCatchAll")) {
     settings.dnsCatchAll = doc["dnsCatchAll"].as<bool>();
@@ -7996,6 +8273,7 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
         request->send(same);
         return;
       }
+      if (nomadGzServe(request, fullPath, etag, "application/x-ndjson", "no-cache")) return;
       nomadSendCardFile(request, fullPath, "application/x-ndjson", etag.length() ? "no-cache" : "no-cache, no-store", etag);
       return;
     }
@@ -8351,6 +8629,20 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
       json += "},";
     }
     json += "\"memLow\":" + String((unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    {
+      // live TCP connections against the cap in src/lwip_nomad/memp.c; atCap: times it was reached
+      // (lwIP then frees a TIME-WAIT connection and asks again, so most are not refusals)
+      uint32_t now = 0, peak = 0, atCap = 0, cap = 0;
+      nomadTcpPcbStats(&now, &peak, &atCap, &cap);
+      json += ",\"tcp\":{\"now\":" + String(now) + ",\"peak\":" + String(peak) +
+              ",\"atCap\":" + String(atCap) + ",\"cap\":" + String(cap) + "}";
+      json += ",\"gz\":" + nomadGzJson();
+      json += ",\"ap\":{\"rx\":" + String((unsigned)g_apRxPkts) + ",\"rxDrops\":" + String((unsigned)g_apRxDrops) +
+              ",\"tx\":" + String((unsigned)g_apTxFrames) + ",\"txRefused\":" + String((unsigned)g_apTxRefused) +
+              ",\"channel\":" + String((unsigned)g_apChannel) + (g_apChannelWhy.length() ? ",\"channelScores\":" + g_apChannelWhy : String("")) + "}";
+      json += ",\"tail\":{\"ms\":" + String((int)g_nomadTailMs) + ",\"rexmits\":" + String((unsigned)g_tailRexmits) +
+              ",\"handshakesMax\":" + String((unsigned)g_handshakesMax) + "}";
+    }
     json += "}";
 
     AsyncWebServerResponse *r = request->beginResponse(200, "application/json", json);
@@ -8412,6 +8704,9 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
 
 
 // Path rules for every request, routes and catch-all alike (NomadGuardWeb.h)
+  // connectivity checks first: one under a foreign hostname never reaches a route or the guard
+  g_captiveStaMode = []() { return g_staMode; };
+  server.addMiddleware(nomadCaptiveMiddleware);
   installNomadGuard(server, NomadGuardHooks{
     [](AsyncWebServerRequest *request) { return checkAdminAuth(request); },
     // the upload switches bind everyone but a signed-in admin (where there is a password:
@@ -8465,9 +8760,10 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
     request->send(200, "application/json", b);
   });
 #if NOMAD_ROUTES_PSRAM
-  heap_caps_malloc_extmem_enable(CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL);   // back to the core's own rule
+  nomadExtmemDefault();   // back to the build's rule
 #endif
   statusNow(SI_LOGO, ST_WORK, "Starting", nullptr, 90);
+  nomadGzBegin();   // gzipped indexes (NomadGzCache.h)
   server.begin();
   g_webServerUp = true;
   if (g_dnsWaitsForServer) { g_dnsWaitsForServer = false; nomadDnsStart(WiFi.softAPIP()); }
@@ -8485,7 +8781,7 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
   {
     BaseType_t t;
 
-    t = xTaskCreatePinnedToCore(+[](void *param){
+    TaskFunction_t streamTask = +[](void *param){
       (void)param;
       for (;;) {
         {
@@ -8506,8 +8802,12 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
 
         vTaskDelay(pdMS_TO_TICKS(10)); // ~100Hz servicing, yields CPU to other tasks
       }
-      vTaskDelete(NULL);
-    }, "StreamingTask", 8 * 1024, NULL, 2, NULL, 1);
+    };
+    // Its stack in PSRAM: it draws, drives the panel's SPI (CPU-copied, no DMA) and the LED, and
+    // never writes flash, so it can run from PSRAM. 8 KB more internal RAM for films. It never
+    // exits, so the WithCaps delete rule never comes up.
+    t = xTaskCreatePinnedToCoreWithCaps(streamTask, "StreamingTask", 8 * 1024, NULL, 2, NULL, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (t != pdPASS) t = xTaskCreatePinnedToCore(streamTask, "StreamingTask", 8 * 1024, NULL, 2, NULL, 1);
     if (t == pdPASS) {
       g_lvglPumpTaskUp = true;
       { LvglLock lock; statusAnimate(1); }   // something pumps LVGL now: pages can fade
@@ -8517,7 +8817,7 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
     }
 
     // UI / background task: lower frequency, handles status updates, temp, SDBAR, client count
-    t = xTaskCreatePinnedToCore(+[](void *param){
+    TaskFunction_t uiTask = +[](void *param){
       (void)param;
       uint32_t lastUpdateTimeLocal = 0;
       uint32_t lastTempReadingLocal = 0;
@@ -8608,8 +8908,13 @@ server.on("/api/wifi-scan", HTTP_GET, [](AsyncWebServerRequest *request){
         // Sleep a bit longer to reduce CPU usage of background tasks
         vTaskDelay(pdMS_TO_TICKS(200));
       }
-      vTaskDelete(NULL);
-    }, "UiTask", 8 * 1024, NULL, 1, NULL, 1); // 6KB hit a stack canary crash at boot
+      vTaskDeleteWithCaps(NULL);
+    };
+    // 8 KB (6 KB hit a stack canary crash at boot), in PSRAM like StreamingTask's: it draws, reads
+    // the temperature and the WiFi state and queues the clock save, and writes no flash or NVS
+    // itself, so it can run with its stack outside internal RAM.
+    t = xTaskCreatePinnedToCoreWithCaps(uiTask, "UiTask", 8 * 1024, NULL, 1, NULL, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (t != pdPASS) t = xTaskCreatePinnedToCoreWithCaps(uiTask, "UiTask", 8 * 1024, NULL, 1, NULL, 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     g_uiTaskUp = (t == pdPASS);
     if (t == pdPASS) {
       webLog("[SYSTEM] UI/background task started", "success");

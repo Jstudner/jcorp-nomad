@@ -55,8 +55,13 @@
     #define LV_MEM_ADR 0     /*0: unused*/
     /*Instead of an address give a memory allocator that will be called to get a memory pool for LVGL. E.g. my_malloc*/
     #if LV_MEM_ADR == 0
-        #undef LV_MEM_POOL_INCLUDE
-        #undef LV_MEM_POOL_ALLOC
+        /* NOMAD: the pool in PSRAM, taken at lv_init(). As a static array it was 48 KB of the
+         * S3's internal RAM, more than the ~41 KB the WiFi driver and the server had left at rest
+         * (2026-12-02). Internal RAM only if PSRAM has no room. The draw band (NomadScreen.cpp)
+         * stays internal for the display's DMA. */
+        #define LV_MEM_POOL_INCLUDE <esp_heap_caps.h>
+        #define LV_MEM_POOL_ALLOC(sz) ({ void *nomad_lv_p = heap_caps_malloc((sz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); \
+                                         nomad_lv_p ? nomad_lv_p : heap_caps_malloc((sz), MALLOC_CAP_8BIT); })
     #endif
 
 #else       /*LV_MEM_CUSTOM*/

@@ -260,7 +260,7 @@ const NomadSubs = {
      that isn't the file must throw, or its error text becomes a blank track for the visit. */
   async _fetchSub(url){
     for (let i = 0; ; i++){
-      const r = await fetch(url);
+      const r = await NomadNet.fetch(url, {}, 8000);   // a reply that never comes mustn't hold the film forever
       if (r.ok) return r.arrayBuffer();
       if (r.status !== 503 || i >= 3) throw new Error('subtitle: ' + r.status);
       await new Promise(res => setTimeout(res, 500 << i));
@@ -282,33 +282,31 @@ const NomadSubs = {
 
   /* subs: [{path, url}] -> Plyr-style track list ({kind,label,srclang,src}) */
   async buildTracks(subs, videoPath){
-    const out = [];
-    for (const s of (subs || [])){
+    // all at once: one after another, each subtitle held the film back by a round trip
+    const list = subs || [];
+    const srcs = await Promise.all(list.map(async (s) => {
       const ext = (String(s.path).match(/\.([a-z0-9]+)$/i) || [,''])[1].toLowerCase();
-      let src = null;
-      if (ext === 'vtt'){
-        src = s.url;
-      } else if (ext === 'srt'){
-        try {
-          if (this._blobCache.has(s.path)){
-            src = this._blobCache.get(s.path);
-          } else {
-            const buf = await this._fetchSub(s.url);
-            let text;
-            try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
-            catch(e){ text = new TextDecoder('windows-1252').decode(buf); } // legacy-encoded srt
-            src = URL.createObjectURL(new Blob([this.srtToVtt(text)], { type: 'text/vtt' }));
-            this._blobCache.set(s.path, src);
-          }
-        } catch(e){ continue; }
-      } else {
-        continue;
-      }
+      if (ext === 'vtt') return s.url;
+      if (ext !== 'srt') return null;
+      try {
+        if (this._blobCache.has(s.path)) return this._blobCache.get(s.path);
+        const buf = await this._fetchSub(s.url);
+        let text;
+        try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+        catch(e){ text = new TextDecoder('windows-1252').decode(buf); } // legacy-encoded srt
+        const src = URL.createObjectURL(new Blob([this.srtToVtt(text)], { type: 'text/vtt' }));
+        this._blobCache.set(s.path, src);
+        return src;
+      } catch(e){ return null; }
+    }));
+    const out = [];
+    list.forEach((s, i) => {
+      if (!srcs[i]) return;
       const label = this.labelFor(s.path, videoPath, out.length);
       out.push({ kind: 'captions', label,
         srclang: label.length === 2 ? label.toLowerCase() : 'en',
-        src });
-    }
+        src: srcs[i] });
+    });
     return out;
   }
 };
@@ -322,14 +320,14 @@ const NomadUI = {
     // firmware's RAM copy first (always current), the file on the card as a
     // fallback for older firmware
     try {
-      const r = await fetch('/api/ui-config?_=' + Date.now(), { cache: 'no-store' });
+      const r = await NomadNet.fetch('/api/ui-config?_=' + Date.now(), { cache: 'no-store' }, 8000);
       if (r.ok) {
         try { this._cfg = JSON.parse(await r.text()) || {}; return this._cfg; }
         catch(e){ /* captive portal HTML from old firmware, use the file */ }
       }
     } catch(e){}
     try {
-      const r = await fetch('/.system-ui.json?_=' + Date.now(), { cache: 'no-store' });
+      const r = await NomadNet.fetch('/.system-ui.json?_=' + Date.now(), { cache: 'no-store' }, 8000);
       this._cfg = r.ok ? (JSON.parse(await r.text()) || {}) : {};
     } catch(e){ this._cfg = {}; }
     return this._cfg;
@@ -575,15 +573,21 @@ const NomadPlyr = {
     if (this._p) return this._p;
     this._p = (async () => {
       if (document.getElementById('sprite-plyr')) return;
-      const r = await fetch('/assets/plyr.svg', { cache: 'force-cache' });
-      if (!r.ok) throw new Error('sprite HTTP ' + r.status);
+      // a busy Nomad answers 503: try a few times, or every control stays blank for the visit
+      let r;
+      for (let i = 0; ; i++) {
+        try { r = await NomadNet.fetch('/assets/plyr.svg', { cache: 'force-cache' }, 8000); } catch (e) { r = null; }
+        if (r && r.ok) break;
+        if (i >= 3) throw new Error('sprite HTTP ' + (r ? r.status : 'timeout'));
+        await new Promise(res => setTimeout(res, 500 * (i + 1)));
+      }
       const svg = await r.text();
       const box = document.createElement('div');
       box.id = 'sprite-plyr';
       box.setAttribute('hidden', '');
       box.innerHTML = svg;
       document.body.insertBefore(box, document.body.firstChild);
-    })().catch(e => { console.warn('[Plyr] sprite load failed', e); });
+    })().catch(e => { console.warn('[Plyr] sprite load failed', e); this._p = null; });   // the next player tries again
     return this._p;
   },
   opts(extra){
@@ -604,7 +608,9 @@ const NomadPlyr = {
     const o = Object.assign({
       controls: this.CONTROLS.slice(),
       settings: ['captions', 'speed'],
-      fullscreen: { enabled: true, fallback: true, iosNative: false },
+      // Android's sign-in page (and other app web views) claim full screen and drop it at once:
+      // there the video fills the window instead
+      fullscreen: { enabled: true, fallback: /Android/.test(navigator.userAgent) && /; wv\)/.test(navigator.userAgent) ? 'force' : true, iosNative: false },
       clickToPlay: false,
       hideControls: true,
       resetOnEnd: false,

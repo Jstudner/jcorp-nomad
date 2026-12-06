@@ -32,7 +32,7 @@
 #include "NomadGuard.h"
 
 #ifndef NOMAD_FW_VERSION
-#define NOMAD_FW_VERSION "5.0"
+#define NOMAD_FW_VERSION "5.1"
 #endif
 #ifndef NOMAD_UPDATE_CHANNEL
 #define NOMAD_UPDATE_CHANNEL "experimental"
@@ -297,7 +297,7 @@ static void nomadUpdateRecover() {
   if (!SD_MMC.exists(NOMAD_UPDATE_JOURNAL)) return;
   File j = SD_MMC.open(NOMAD_UPDATE_JOURNAL, FILE_READ);
   int put = 0, n = 0;
-  while (j && j.available() && n < NOMAD_UPDATE_MAX_FILES) {
+  while (j && j.available() && n < 8192) {   // a firmware pack's interface can be a whole card's worth
     String p = j.readStringUntil('\n');
     p.trim();
     if (!nomadUpdatablePath(p)) continue;

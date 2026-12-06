@@ -8,10 +8,10 @@
 <meta name="description" content="Jcorp Nomad Media Server – Offline Maps">
 <title>Nomad • Maps</title>
 <link rel="icon" href="favicon.ico" type="image/x-icon">
-<link rel="stylesheet" href="/master.css">
-<link rel="stylesheet" href="/assets/maps/maplibre-gl.css">
-<script src="/theme-boot.js?v=5"></script>
-<script src="/theme-manager.js?v=5"></script>
+<link rel="stylesheet" href="/master.css?v=01b08248bb">
+<link rel="stylesheet" href="/assets/maps/maplibre-gl.css?v=d8617d8421">
+<script src="/theme-boot.js?v=04011d39ba"></script>
+<script src="/theme-manager.js?v=d7dd0be25a"></script>
 <script>
   /* MapLibre needs WebGL2 and module scripts. Phones without them get the basic map. */
   (function () {
@@ -24,13 +24,13 @@
     if (!ok) location.replace('/maps-basic.html' + location.hash);
   })();
 </script>
-<script src="/assets/maps/pmtiles.js"></script>
-<script src="/assets/maps/basemaps.js"></script>
-<script src="/assets/maps/nomad-route.js"></script>
-<script src="/assets/maps/nomad-overzoom.js"></script>
-<script src="/assets/maps/nomad-coords.js"></script>
-<script src="/nomad-icons.js"></script>
-<script src="/nomad-utils.js?v=52"></script>
+<script src="/assets/maps/pmtiles.js?v=ca16879182"></script>
+<script src="/assets/maps/basemaps.js?v=5beeab0e0d"></script>
+<script src="/assets/maps/nomad-route.js?v=51639908b1"></script>
+<script src="/assets/maps/nomad-overzoom.js?v=fd4a539345"></script>
+<script src="/assets/maps/nomad-coords.js?v=e7aa14bed4"></script>
+<script src="/nomad-icons.js?v=d76ad81542"></script>
+<script src="/nomad-utils.js?v=7df66aeb0a"></script>
 <style>
   /* The map is the page, everything else floats on it. */
   html,body{height:100%;margin:0;overflow:hidden}
@@ -296,7 +296,7 @@
 
   <!-- on a P4 this page is in flash and the maps code is on the card. a card without it
        falls back to the basic map, which needs nothing from assets/maps -->
-  <script type="module" src="/assets/maps/nomad-maps.js?v=20261029"
+  <script type="module" src="/assets/maps/nomad-maps.js?v=3744eeed6c"
           onerror="location.replace('/maps-basic.html' + location.search)"></script>
 </body>
 </html>

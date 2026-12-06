@@ -6,13 +6,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Nomad • Watch together</title>
 <link rel="icon" href="/favicon.ico">
-<link rel="stylesheet" href="/master.css">
-<link rel="stylesheet" href="/assets/plyr.css">
-<script src="/theme-boot.js?v=5"></script>
-<script src="/nomad-icons.js?v=1"></script>
-<script src="/nomad-utils.js?v=52"></script>
-<script src="/assets/plyr.min.js"></script>
-<script src="/theme-manager.js?v=5"></script>
+<link rel="stylesheet" href="/master.css?v=01b08248bb">
+<link rel="stylesheet" href="/assets/plyr.css?v=2ee7208017">
+<script src="/theme-boot.js?v=04011d39ba"></script>
+<script src="/nomad-icons.js?v=d76ad81542"></script>
+<script src="/nomad-utils.js?v=7df66aeb0a"></script>
+<script src="/assets/plyr.min.js?v=7572410db5"></script>
+<script src="/theme-manager.js?v=d7dd0be25a"></script>
 <style>
   /* Watch together. The party state lives on Nomad (NomadParty.h). */
   :root { --wt-r: 14px; }
@@ -543,7 +543,7 @@ async function poll(force) {
   const t0 = performance.now();
   try {
     const qs = `code=${me.code}&m=${me.member}&ready=${ready ? 1 : 0}` + (force || !st ? '' : `&since=${lastSeq}`);
-    const r = await fetch('/api/party/state?' + qs, { cache: 'no-store' });
+    const r = await NomadNet.fetch('/api/party/state?' + qs, { cache: 'no-store' }, 8000);   // a reply that never comes would stop the loop
     const t1 = performance.now();
     if (r.status === 404) { gone('That party has ended.'); return; }
     if (!r.ok) throw new Error('HTTP ' + r.status);

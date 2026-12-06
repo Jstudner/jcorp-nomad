@@ -7,12 +7,12 @@
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <meta name="description" content="Jcorp Nomad Menu" />
 <title>Jcorp Nomad</title>
-<script src="/nomad-icons.js?v=1"></script>
+<script src="/nomad-icons.js?v=d76ad81542"></script>
 <link rel="icon" href="/favicon.ico" />
-<link rel="stylesheet" href="/master.css">
-<script src="/theme-boot.js?v=5"></script>
-<script src="/theme-manager.js?v=5"></script>
-<script src="/nomad-utils.js?v=52"></script>
+<link rel="stylesheet" href="/master.css?v=01b08248bb">
+<script src="/theme-boot.js?v=04011d39ba"></script>
+<script src="/theme-manager.js?v=d7dd0be25a"></script>
+<script src="/nomad-utils.js?v=7df66aeb0a"></script>
 <style>
   /* Menu-specific functional CSS layout and search functionality */
   :root {
@@ -593,7 +593,7 @@
     </div>
 
     <div class="search-row" style="position:relative; z-index:210;">
-      <input id="searchInput" class="search-input" placeholder="Search" aria-label="Search">
+      <input id="searchInput" class="search-input" placeholder="Search" aria-label="Search" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
       <div id="searchLoader" class="search-loader" aria-hidden="true"><div class="bar"></div></div>
     </div>
 
@@ -702,7 +702,7 @@ function getArchiveIndex() {
   if (__archiveIndexReady) return __archiveIndexReady;
   __archiveIndexReady = (async () => {
     try {
-      await loadScriptOnce('/assets/nomad-zim.js?v=idx3');  // ?v defeats a stale cached copy
+      await loadScriptOnce('/assets/nomad-zim.js?v=52290d9729');  // ?v defeats a stale cached copy
       const idx = new NomadZim.NomadArchiveIndex('/Archive/.nomad-zim');
       await idx.load();
       if (!idx.manifest || !idx.manifest.archives || !idx.manifest.archives.length) {
@@ -1026,13 +1026,15 @@ async function buildSearchIndex(forceRebuild = false){
       // and the next search builds it again.
       let missing = 0;
       const getBucket = async (b) => {
-        const idxUrl = `${INDEX_DIR}/${b}.index.ndjson`;
+        // the URL the library pages use (NomadIndex._text), so the browser keeps one copy: the
+        // index file's own path downloaded each section a second time
+        const idxUrl = '/api/index?path=' + encodeURIComponent('/' + b);
         for(let i = 0; i < 3; i++){
           if(i) await new Promise(r => setTimeout(r, 800 * i));
           try {
             const r = await NomadNet.fetch(idxUrl, { cache: 'no-cache' }, 20000);
             if(r.status === 404) return { bucket: b, txt: '' };     // no index for that section: nothing in it
-            if(!r.ok) continue;
+            if(r.status === 202 || !r.ok) continue;                 // 202: being built
             const txt = await r.text();
             return { bucket: b, txt: /^\s*</.test(txt) ? '' : txt };
           } catch(e){}

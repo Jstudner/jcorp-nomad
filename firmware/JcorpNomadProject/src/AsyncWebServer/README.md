@@ -25,5 +25,10 @@ Modified for Nomad, November 2026. Every change is flagged `NOMAD PATCH` in the 
   `ChunkPrint.h`, `ESPAsyncWebServer.h`) made `#include "X.h"`, so a copy of the library
   installed in Arduino can't be mixed in.
 
+- `WebResponses.cpp` (`credit_on_send`): a pass takes an in-flight credit only when it sent
+  something. The release took one on every pass, including one whose fill answered "try again" or
+  that the send gate held to 0, so a few such passes left no credit and nothing in flight, and the
+  reply froze for good past 64 KB. Found on the P4 (a page stopped 46 s and was closed short).
+
 To take a newer release: copy its `src/` over this folder, keep this README, and apply the
 same changes again (search the old copy for `NOMAD PATCH`).

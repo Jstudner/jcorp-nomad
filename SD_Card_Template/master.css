@@ -2305,3 +2305,9 @@ body.dark .plyr {
 .plyr:fullscreen video { max-height: none !important; width: 100%; height: 100%; object-fit: contain; }
 .plyr:-webkit-full-screen video { max-height: none !important; width: 100%; height: 100%; object-fit: contain; }
 .plyr--fullscreen-fallback video { max-height: none !important; width: 100%; height: 100%; object-fit: contain; }
+
+/* iOS zooms the page into any text field under 16 px when it gets focus */
+@media (max-width: 600px) {
+  input[type="text"], input[type="search"], input[type="password"], input[type="number"],
+  input[type="email"], input[type="url"], input:not([type]), textarea, select { font-size: 16px; }
+}

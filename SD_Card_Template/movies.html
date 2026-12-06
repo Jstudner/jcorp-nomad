@@ -7,15 +7,15 @@
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 
 <title>Nomad • Movies</title>
-<link rel="stylesheet" href="/assets/plyr.css" />
-<link rel="stylesheet" href="/master.css">
-<script src="/theme-boot.js?v=5"></script>
-<script src="/nomad-icons.js?v=1"></script>
-<script src="/assets/nomad-marks.js?v=1"></script>
-<script src="/nomad-utils.js?v=52"></script>
+<link rel="stylesheet" href="/assets/plyr.css?v=2ee7208017" />
+<link rel="stylesheet" href="/master.css?v=01b08248bb">
+<script src="/theme-boot.js?v=04011d39ba"></script>
+<script src="/nomad-icons.js?v=d76ad81542"></script>
+<script src="/assets/nomad-marks.js?v=169de3f39f"></script>
+<script src="/nomad-utils.js?v=7df66aeb0a"></script>
 <script>document.addEventListener('DOMContentLoaded', () => NomadPlyr.ready());</script>
-<script src="/assets/plyr.min.js"></script>
-<script src="/theme-manager.js?v=5"></script>
+<script src="/assets/plyr.min.js?v=7572410db5"></script>
+<script src="/theme-manager.js?v=d7dd0be25a"></script>
 
 <style>
   /* Functional CSS: Movies-specific layout and Plyr.js customization */
@@ -677,7 +677,7 @@ function showMovieOptions(movie){
    They take turns on one Back entry: going from the popup to the player hands it over, as
    dropping one history entry and adding another in the same moment loses one of them. */
 function closeModal(handOver){ modal.style.display = 'none'; if(handOver !== true) NomadBack.done('film'); }
-function closeFilm(){ if(videoModal.style.display === 'flex') closeVideo(); else closeModal(); }
+function closeFilm(){ openGen++; if(videoModal.style.display === 'flex') closeVideo(); else closeModal(); }   // an open still loading stops
 // bookmarks and notes by time in the film, kept on this phone
 window.videoMarks = NomadMarks.attach(document.getElementById('videoMarksBtn'), {
   key: () => currentMovie && currentMovie.path,
@@ -759,16 +759,32 @@ async function openVideo(src, useResume=false){
   videoPlayer.innerHTML = '';
   videoPlayer.addEventListener('loadedmetadata', () => { if(gen === openGen && movie) mediaReadyFor = movie.path; }, { once: true });
 
+  // the player shows at once: on a busy Nomad the subtitles and the first player build can take
+  // seconds, and a tap that shows nothing gets tapped again
+  videoModal.style.display = 'flex';
+  NomadBack.open('film', closeFilm);
+  videoTitle.textContent = currentMovie ? currentMovie.name : '';
+
   // every sidecar subtitle becomes a selectable track; srt is converted to VTT
   // (browsers render nothing for raw srt in <track>)
   const subtitles = await NomadSubs.buildTracks(
     ((currentMovie && currentMovie.subtitles) || []).map(s => ({ path: s.path, url: fileUrl(s.path) })),
     currentMovie && currentMovie.path);
+  if (gen !== openGen) return;   // closed, or another film opened, while they loaded
 
   if (!window.plyrInstance) {
     // shared player build (nomad-utils.js). captions.update is needed because tracks are
     // appended after the player exists. Without it Plyr ignores them after the first title.
     window.plyrInstance = await NomadPlyr.create(videoPlayer, { captions: { update: true } });
+    // the handlers go on before the check: later opens reuse this player and skip this block
+    window.plyrInstance.on('pause', () => { saveNow(); });
+    window.plyrInstance.on('seeked', () => { saveNow(); });
+    window.plyrInstance.on('ended', () => {
+      const dur = window.plyrInstance.duration || 0;
+      if(currentMovie && mediaReadyFor === currentMovie.path) recordFilm(currentMovie, dur, dur);
+      stopAutosave();
+    });
+    if (gen !== openGen) return;
 
     try {
       const allImages = document.querySelectorAll('img[loading="lazy"]');
@@ -782,13 +798,6 @@ async function openVideo(src, useResume=false){
       console.warn('Could not pause image loading', e);
     }
 
-    window.plyrInstance.on('pause', () => { saveNow(); });
-    window.plyrInstance.on('seeked', () => { saveNow(); });
-    window.plyrInstance.on('ended', () => {
-      const dur = window.plyrInstance.duration || 0;
-      if(currentMovie && mediaReadyFor === currentMovie.path) recordFilm(currentMovie, dur, dur);
-      stopAutosave();
-    });
   }
 
   videoPlayer.src = src;
@@ -805,9 +814,6 @@ async function openVideo(src, useResume=false){
   NomadPlyr.previews(window.plyrInstance, currentMovie && currentMovie.path);   // seek previews, if made
   if (window.videoMarks) videoMarks.refresh();
 
-  videoModal.style.display = 'flex';
-  NomadBack.open('film', closeFilm);
-  videoTitle.textContent = currentMovie ? currentMovie.name : '';
   setMediaSession(currentMovie);
 
   if (startTime > 0) {

@@ -8,9 +8,9 @@
 <meta name="description" content="Jcorp Nomad Media Server - Chat">
 <title>Nomad • Chat</title>
 <link rel="icon" href="favicon.ico" type="image/x-icon">
-<link rel="stylesheet" href="/master.css">
-<script src="/theme-boot.js?v=5"></script>
-<script src="/theme-manager.js?v=5"></script>
+<link rel="stylesheet" href="/master.css?v=01b08248bb">
+<script src="/theme-boot.js?v=04011d39ba"></script>
+<script src="/theme-manager.js?v=d7dd0be25a"></script>
 <style>
   html, body { height: 100dvh; }
   body { display: flex; flex-direction: column; overflow: hidden; }
@@ -82,6 +82,13 @@
   </main>
 
 <script>
+// a fetch that gives up: a reply that never comes (Nomad restarted, phone out of range) would
+// otherwise stop the poll for good
+function timedFetch(url, opts, ms){
+  if (typeof AbortController === 'undefined') return fetch(url, opts);
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms || 10000);
+  return fetch(url, Object.assign({}, opts, { signal: ctl.signal })).finally(() => clearTimeout(t));
+}
 // storage that never throws: where site data is blocked a bare call stops the whole page
 var chatStore = {
   get: function(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
@@ -229,7 +236,7 @@ const Chat = {
     let ok = false;
     try {
       for(let page = 0; page < 10; page++){
-        const res = await fetch(`/api/chat?after=${this.after}&epoch=${this.epoch}&_=${Date.now()}`, { cache: 'no-store' });
+        const res = await timedFetch(`/api/chat?after=${this.after}&epoch=${this.epoch}&_=${Date.now()}`, { cache: 'no-store' }, 10000);
         if(res.status === 404){ this._goLegacy(); return; }
         if(!res.ok) break;
         const j = await res.json();

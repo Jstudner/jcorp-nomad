@@ -2,6 +2,7 @@
 #include "NomadScreen.h"
 #include <SPI.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 
 volatile uint32_t g_lcdFlushes = 0;
 
@@ -115,9 +116,11 @@ void panelBegin() {
 }
 
 // LVGL draws a band of the screen at a time into this buffer. The flush returns only once the
-// pixels are on the panel, so one buffer is enough.
+// pixels are on the panel, so one buffer is enough. It lives in PSRAM: the SPI driver copies it
+// into the FIFO with the CPU (no DMA), and 5.5 KB of internal RAM is film data in flight.
 lv_disp_draw_buf_t s_drawBuf;
-lv_color_t s_band[SCREEN_W * SCREEN_H / 20];
+constexpr size_t BAND_PX = SCREEN_W * SCREEN_H / 20;
+lv_color_t *s_band = nullptr;
 lv_disp_drv_t s_disp;
 
 void flush(lv_disp_drv_t *drv, const lv_area_t *a, lv_color_t *px) {
@@ -138,7 +141,9 @@ void screenBegin() {
   panelBegin();
 
   lv_init();
-  lv_disp_draw_buf_init(&s_drawBuf, s_band, nullptr, sizeof(s_band) / sizeof(s_band[0]));
+  s_band = static_cast<lv_color_t *>(heap_caps_malloc(BAND_PX * sizeof(lv_color_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!s_band) s_band = static_cast<lv_color_t *>(heap_caps_malloc(BAND_PX * sizeof(lv_color_t), MALLOC_CAP_8BIT));
+  lv_disp_draw_buf_init(&s_drawBuf, s_band, nullptr, BAND_PX);
   lv_disp_drv_init(&s_disp);
   s_disp.hor_res = SCREEN_W;
   s_disp.ver_res = SCREEN_H;

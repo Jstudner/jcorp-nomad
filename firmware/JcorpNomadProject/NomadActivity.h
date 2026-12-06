@@ -50,7 +50,15 @@ struct ActBlock { uint32_t ip = 0; String path; uint32_t until = 0; };
 
 static void usageNotePlay(const String &path);   // NomadUsage.h: a new viewer of a file is a play
 
-static ActRow g_act[ACT_MAX];
+// in PSRAM, made once at the top of setup() (nomadActAlloc); a row holds a String and a shared_ptr,
+// so each is constructed in place
+static ActRow *g_act = nullptr;
+static void nomadActAlloc() {
+  void *p = heap_caps_calloc(ACT_MAX, sizeof(ActRow), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) p = heap_caps_calloc(ACT_MAX, sizeof(ActRow), MALLOC_CAP_8BIT);
+  g_act = static_cast<ActRow *>(p);
+  for (int i = 0; g_act && i < ACT_MAX; i++) new (&g_act[i]) ActRow();
+}
 static ActBlock g_actBlock[ACT_BLOCKS];
 static uint32_t g_actNextId = 1;
 static SemaphoreHandle_t g_actMx = nullptr;
@@ -84,7 +92,7 @@ static void actDevice(AsyncWebServerRequest *r, char *out, size_t n) {
 }
 
 static void actPrune(uint32_t now) {
-  for (auto &a : g_act) {
+  for (ActRow *ap = g_act; ap && ap < g_act + ACT_MAX; ++ap) { ActRow &a = *ap;
     if (!a.id) continue;
     bool live = false;
     for (auto *l : a.live) if (l) live = true;
@@ -111,7 +119,7 @@ static uint32_t nomadActNote(AsyncWebServerRequest *r, const String &path, uint6
   if (!lk.ok) return 0;
   actPrune(now);
   ActRow *row = nullptr, *freeRow = nullptr, *oldest = nullptr;
-  for (auto &a : g_act) {
+  for (ActRow *ap = g_act; ap && ap < g_act + ACT_MAX; ++ap) { ActRow &a = *ap;
     if (a.id && a.ip == ip && a.path == path) { row = &a; break; }
     if (!a.id && !freeRow) freeRow = &a;
     if (a.id && (!oldest || a.last < oldest->last)) oldest = &a;
@@ -142,7 +150,7 @@ static void nomadActGone(uint32_t id, AsyncWebServerRequest *r) {
   if (!id) return;
   ActLock lk;
   if (!lk.ok) return;
-  for (auto &a : g_act) {
+  for (ActRow *ap = g_act; ap && ap < g_act + ACT_MAX; ++ap) { ActRow &a = *ap;
     if (a.id != id) continue;
     for (auto &l : a.live) if (l == r) l = nullptr;
     a.last = millis();
@@ -162,7 +170,7 @@ static void nomadActRegister(AsyncWebServer &server) {
       ActLock lk;
       if (lk.ok) {
         actPrune(now);
-        for (auto &a : g_act) {
+        for (ActRow *ap = g_act; ap && ap < g_act + ACT_MAX; ++ap) { ActRow &a = *ap;
           if (!a.id) continue;
           int live = 0;
           for (auto *l : a.live) if (l) live++;
@@ -205,7 +213,7 @@ static void nomadActRegister(AsyncWebServer &server) {
       ActLock lk;
       if (!lk.ok) { r->send(503, "application/json", "{\"error\":\"busy\"}"); return; }
       ActRow *row = nullptr;
-      for (auto &a : g_act) if (a.id && a.id == id) { row = &a; break; }
+      for (int i = 0; g_act && i < ACT_MAX; i++) if (g_act[i].id && g_act[i].id == id) { row = &g_act[i]; break; }
       if (!row) { r->send(404, "application/json", "{\"error\":\"Not playing any more\"}"); return; }
       // refuse the file to that device first, so a player that reconnects at once is turned away
       ActBlock *slot = &g_actBlock[0];
@@ -231,7 +239,7 @@ static void nomadActRegister(AsyncWebServer &server) {
     const uint32_t id = r->hasParam("id", true) ? r->getParam("id", true)->value().toInt() : 0;
     ActLock lk;
     if (!lk.ok) { r->send(503, "application/json", "{\"error\":\"busy\"}"); return; }
-    for (auto &a : g_act) {
+    for (ActRow *ap = g_act; ap && ap < g_act + ACT_MAX; ++ap) { ActRow &a = *ap;
       if (!a.id || a.id != id) continue;
       for (auto &b : g_actBlock) if (b.until && b.ip == a.ip && b.path == a.path) b = ActBlock();
       r->send(200, "application/json", "{\"ok\":true}");

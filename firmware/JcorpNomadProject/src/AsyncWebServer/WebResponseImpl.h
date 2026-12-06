@@ -80,6 +80,7 @@ private:
   std::vector<uint8_t> _cache;
   // intermediate buffer to copy outbound data to, also it will keep pending data between _send calls
   std::unique_ptr<std::array<uint8_t, ASYNC_RESPONCE_BUFF_SIZE> > _send_buffer;
+  bool _nomadEndPending{false};   // NOMAD PATCH end_after_drain: last piece filled, not all of it in the socket yet
   // buffer data size specifiers
   size_t _send_buffer_offset{0}, _send_buffer_len{0};
   size_t _readDataFromCacheOrContent(uint8_t *data, const size_t len);

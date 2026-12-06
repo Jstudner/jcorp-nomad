@@ -37,7 +37,15 @@ const ThemeManager = {
     }
   },
 
-  async sync() {
+  // Every page asked the card on load, and every music frame too. Frames take the window's
+  // copy, and a tab asks at most every 2 minutes; sync(true) asks now (after a theme save).
+  async sync(force) {
+    try {
+      if (!force && window !== window.top) return;
+      const at = +sessionStorage.getItem('nomadThemeSyncAt') || 0;
+      if (!force && Date.now() - at < 120000) return;
+      sessionStorage.setItem('nomadThemeSyncAt', String(Date.now()));
+    } catch (e) {}
     const file = await this.fetchCard();
     if (file === undefined) return;
     const before = this.getDarkMode();

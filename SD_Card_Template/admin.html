@@ -2,9 +2,9 @@
 <!-- Version 7 -->
 <html lang="en">
 <head>
-    <link rel="stylesheet" href="/master.css">
-    <script src="/theme-boot.js?v=5"></script>
-<script src="/nomad-icons.js?v=1"></script>
+    <link rel="stylesheet" href="/master.css?v=01b08248bb">
+    <script src="/theme-boot.js?v=04011d39ba"></script>
+<script src="/nomad-icons.js?v=d76ad81542"></script>
   <meta charset="UTF-8">
 <script>/* nomad-load-guard: reload, twice at most, when one of Nomad's own scripts or stylesheets fails to load */(function(){var k='nomadLoadGuard:'+location.pathname;window.addEventListener('error',function(e){var t=e.target;if(!t||!t.tagName)return;var s=t.tagName==='SCRIPT',c=t.tagName==='LINK'&&/stylesheet/i.test(t.rel||'');if(!s&&!c)return;var u=t.src||t.href||'';if(u.indexOf(location.origin+'/')!==0)return;var n=0;try{n=+sessionStorage.getItem(k)||0;}catch(x){return;}if(n>=2)return;try{sessionStorage.setItem(k,String(n+1));}catch(x){return;}setTimeout(function(){location.reload();},1500*(n+1));},true);window.addEventListener('load',function(){setTimeout(function(){try{sessionStorage.removeItem(k);}catch(x){}},15000);});})();</script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -721,7 +721,7 @@
       transform: translateX(26px);
     }
   </style>
-  <script src="theme-manager.js?v=5"></script>
+  <script src="theme-manager.js?v=d7dd0be25a"></script>
 
   <style>
   /* Admin page layout: one sticky top, one section at a time, one card and control
@@ -971,7 +971,7 @@
 
       <div class="form-group">
         <label class="form-label" for="wifi-sta-ssid">Network name (SSID)</label>
-        <input type="text" id="wifi-sta-ssid" class="form-control" autocomplete="off" placeholder="Your home WiFi">
+        <input type="text" id="wifi-sta-ssid" class="form-control" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Your home WiFi">
       </div>
 
       <button id="wifi-scan-btn" class="btn btn-secondary" style="width: 100%;" title="Playback may pause a moment">Scan for networks</button>
@@ -1182,11 +1182,28 @@
         <div class="adm-kv"><span class="label">Password</span><span id="bar-wifi-pass" class="value">&mdash;</span></div>
         <div class="form-group">
           <label class="form-label" for="ssid">Network name</label>
-          <input type="text" id="ssid" class="form-control" maxlength="32">
+          <input type="text" id="ssid" class="form-control" maxlength="32" autocapitalize="off" autocorrect="off" spellcheck="false">
         </div>
         <div class="form-group">
           <label class="form-label" for="wifi-password">Password</label>
-          <input type="text" id="wifi-password" class="form-control" maxlength="63" autocomplete="off" title="8 to 63 characters, or empty for an open network">
+          <input type="text" id="wifi-password" class="form-control" maxlength="63" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" title="8 to 63 characters, or empty for an open network">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="ap-channel">Channel</label>
+          <select id="ap-channel" class="form-control">
+            <option value="0">Auto (adds ~2 s to start)</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+            <option value="5">5</option>
+            <option value="6">6</option>
+            <option value="7">7</option>
+            <option value="8">8</option>
+            <option value="9">9</option>
+            <option value="10">10</option>
+            <option value="11">11</option>
+          </select>
         </div>
         <div class="adm-btn-row">
           <button onclick="updateWiFiSettings()" class="btn btn-primary">Save hotspot</button>
@@ -1254,6 +1271,7 @@
           </div>
         </div>
         <div id="fw-msg" class="adm-msg"></div>
+        <button type="button" id="fw-reload" class="btn btn-secondary" hidden onclick="location.reload()">Reload page</button>
       </div>
       <div class="card" data-sec="device">
         <h2>Backup</h2>
@@ -1352,9 +1370,9 @@
   </div>
 
   <!-- version query busts the firmware's max-age file caching (bump when admin.js changes) -->
-  <script src="/nomad-utils.js?v=52"></script>
-  <script src="/assets/nomad-files.js?v=4"></script>
-  <script src="admin.js?v=58"></script>
+  <script src="/nomad-utils.js?v=7df66aeb0a"></script>
+  <script src="/assets/nomad-files.js?v=94b393756c"></script>
+  <script src="admin.js?v=a54b21c8b4"></script>
 </body>
 </html>
 

@@ -6,14 +6,14 @@
 <script>/* nomad-load-guard: reload, twice at most, when one of Nomad's own scripts or stylesheets fails to load */(function(){var k='nomadLoadGuard:'+location.pathname;window.addEventListener('error',function(e){var t=e.target;if(!t||!t.tagName)return;var s=t.tagName==='SCRIPT',c=t.tagName==='LINK'&&/stylesheet/i.test(t.rel||'');if(!s&&!c)return;var u=t.src||t.href||'';if(u.indexOf(location.origin+'/')!==0)return;var n=0;try{n=+sessionStorage.getItem(k)||0;}catch(x){return;}if(n>=2)return;try{sessionStorage.setItem(k,String(n+1));}catch(x){return;}setTimeout(function(){location.reload();},1500*(n+1));},true);window.addEventListener('load',function(){setTimeout(function(){try{sessionStorage.removeItem(k);}catch(x){}},15000);});})();</script>
 <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0" />
 <title>Nomad • Archive</title>
-<link rel="stylesheet" href="/master.css">
-<script src="/theme-boot.js?v=5"></script>
-<script src="/theme-manager.js?v=5"></script>
-<script src="/nomad-icons.js?v=1"></script>
-<script src="/nomad-utils.js?v=52"></script>
-<script src="/assets/xzwasm.min.js?v=2"></script>
-<script src="/assets/fzstd.min.js?v=2"></script>
-<script src="/assets/nomad-zim.js?v=8"></script>
+<link rel="stylesheet" href="/master.css?v=01b08248bb">
+<script src="/theme-boot.js?v=04011d39ba"></script>
+<script src="/theme-manager.js?v=d7dd0be25a"></script>
+<script src="/nomad-icons.js?v=d76ad81542"></script>
+<script src="/nomad-utils.js?v=7df66aeb0a"></script>
+<script src="/assets/xzwasm.min.js?v=fb7e7a0e39"></script>
+<script src="/assets/fzstd.min.js?v=fbea1c25c4"></script>
+<script src="/assets/nomad-zim.js?v=52290d9729"></script>
 <style>
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; }

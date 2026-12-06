@@ -93,7 +93,7 @@ I also got to test away from the dorm this time. With less traffic around, Nomad
 - **Cookbook:** Recipe library with tick-off ingredient and step checklists.
 - **Workshop:** 3D-print model library with an in-browser STL/3MF/OBJ preview.
 - **Subtitles:** Sidecar subtitle files attach themselves to a video by filename, with selectable language tracks.
-- **Firmware Updates:** Update from the admin panel with a signed build, no PC needed, and it rolls back on its own if the new one fails.
+- **Firmware Updates:** Update from the admin panel with a signed build, no PC needed, and it rolls back on its own if the new one fails. One update file can carry the interface files too.
 - **Admin Panel:** Device controls, library indexing, per page switches, Activity, card health, themes and a WiFi QR code, behind a sign in.
 - **Themes:** 28 built in, plus a Theme Customizer for making your own.
 - **File Browser:** Upload, rename, delete, download, and inline file editing. (Recommended to use a PC)
@@ -102,7 +102,7 @@ I also got to test away from the dorm this time. With less traffic around, Nomad
 - **Movies & Shows:** Season and special folder support, Up next, seek previews and resume on every episode.
 - **Digital Library:** EPUB, PDF, a Comic/Webtoon reader, audiobooks, and read aloud for e-books.
 - **Gallery & Files:** Photo viewer with folders and thumbnails, and Files opens docs, slides and sheets.
-- **Captive Portal:** Joining the hotspot opens Nomad on its own.
+- **Captive Portal:** Joining the hotspot opens a sign-in page with the steps for that phone or computer. On Android, Nomad also works in that page with mobile data still on.
 - **Mobile-Friendly UI:** Built for phones first.
 
 ---
@@ -193,7 +193,7 @@ If you would rather not deal with the library alignment and scary software, use 
 3. Place media in `/Movies`, `/Shows`, `/Books`, `/Music`, `/Gallery`, `/Files`, `/Games`, `/Cookbook`, `/Workshop`. (ZIMs, Maps and Translate packs get prepped with Nomad Tools, see below.)
 4. Insert the SD card and plug Nomad into a USB port.
 5. Connect to Wi-Fi `Jcorp_Nomad` with password: `password`.
-6. Open the browser interface.
+6. Follow the sign-in page that opens, or go to `http://192.168.4.1` in a browser.
 7. Open the admin panel (gear icon) → **Library index** → **Start scan**.
 8. The first scan may take a few minutes on a big card.
 9. Return to Menu page and enjoy your media!

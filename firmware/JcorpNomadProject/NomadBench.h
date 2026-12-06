@@ -23,6 +23,7 @@
 #include <Arduino.h>
 #include "src/AsyncWebServer/ESPAsyncWebServer.h"   // carried here, with Nomad's limits (src/AsyncWebServer/README.md)
 #include <esp_wifi.h>
+#include "esp_private/wifi.h"   // esp_wifi_internal_set_fix_rate (bench only)
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
 #include <rom/ets_sys.h>
@@ -245,7 +246,10 @@ static String benchRadioJson() {
   j += ",\"stations\":[";
   wifi_sta_list_t sl = {};
   if (esp_wifi_ap_get_sta_list(&sl) == ESP_OK) {
-    for (int i = 0; i < sl.num; i++) {
+    // num is the radio's real count, the array holds ESP_WIFI_MAX_CONN_NUM (10 on the P4's
+    // host): past 10 phones the loop read off its end (C6 slave review, 2026-12-02)
+    const int n = sl.num < ESP_WIFI_MAX_CONN_NUM ? sl.num : ESP_WIFI_MAX_CONN_NUM;
+    for (int i = 0; i < n; i++) {
       const wifi_sta_info_t &s = sl.sta[i];
       if (i) j += ",";
       j += "{\"mac\":\"" + benchMac(s.mac) + "\",\"rssi\":" + String(s.rssi) + ",\"phy\":\"";
@@ -694,6 +698,7 @@ static void benchSerialTick() {
 // an ack (and whether lwIP put those buffers in internal RAM or PSRAM), connections, media
 // replies. Every failed allocation is kept too (size, caps, task), and a 1 s timeline in
 // PSRAM. ?reset=1 starts over. ?csv=1 gives the timeline.
+extern "C" uint32_t nomad_tcp_pcb_cap;   // src/lwip_nomad/memp.c
 #include "lwip/priv/tcp_priv.h"
 #include <esp_memory_utils.h>
 struct MwTcp { uint16_t pcbs, tw, segs; uint32_t unsent, unacked, bufInt, bufExt, ooseq; };
@@ -895,6 +900,64 @@ static void benchMemWhy(AsyncWebServerRequest *r) {
 static void nomadBenchRegister(AsyncWebServer &server) {
   server.on("/bench/memwhy", HTTP_GET, benchMemWhy);
   server.on("/bench/blast", HTTP_GET, benchBlast);
+  // Every live TCP connection as lwIP sees it: timers in 500 ms ticks (rto, rtime), RTT estimate
+  // (sa, sv), cwnd, ssthresh, retransmits since the last ack, bytes out, segments unacked and
+  // unsent, priority (65 = a film). From the P4 work, where it found the retransmit stalls.
+  server.on("/bench/pcbs", HTTP_GET, [](AsyncWebServerRequest *r) {
+    // The walk runs on lwIP's side (nomadPcbSet explains why): under the core lock on the S3,
+    // as a call on lwIP's thread on the P4. The JSON is built there, bench only.
+    struct Walk { struct tcpip_api_call_data call; String *j; } w = {};
+    String j = "[";
+    w.j = &j;
+    auto fn = [](struct tcpip_api_call_data *d) -> err_t {
+      String &j = *((Walk *)d)->j;
+      for (struct tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+        int ua = 0, us = 0;
+        for (struct tcp_seg *g = p->unacked; g; g = g->next) ua++;
+        for (struct tcp_seg *g = p->unsent; g; g = g->next) us++;
+        if (j.length() > 1) j += ",";
+        j += "{\"port\":" + String(p->remote_port) + ",\"state\":" + String((int)p->state) +
+             ",\"rto\":" + String(p->rto) + ",\"rtime\":" + String(p->rtime) + ",\"sa\":" + String(p->sa) +
+             ",\"sv\":" + String(p->sv) + ",\"nrtx\":" + String(p->nrtx) + ",\"cwnd\":" + String(p->cwnd) +
+             ",\"ssthresh\":" + String(p->ssthresh) + ",\"sndbuf\":" + String(p->snd_buf) +
+             ",\"out\":" + String((uint32_t)(p->snd_lbb - p->lastack)) + ",\"unacked\":" + String(ua) +
+             ",\"unsent\":" + String(us) + ",\"dupacks\":" + String(p->dupacks) + "}";
+      }
+      return ERR_OK;
+    };
+#if LWIP_TCPIP_CORE_LOCKING
+    LOCK_TCPIP_CORE(); fn(&w.call); UNLOCK_TCPIP_CORE();
+#else
+    tcpip_api_call(fn, &w.call);
+#endif
+    j += "]";
+    r->send(200, "application/json", j);
+  });
+  // /bench/lwip?tail=ms: the fast tail retransmit, 0 = off (JcorpNomadProject.ino)
+  // Runtime knobs. pcbmax: TCP connection cap; budget / dmares: the film share and the DMA
+  // reserve (bytes); extmem=N: malloc
+  // requests of N bytes or more go to PSRAM first (the core's rule is 4096); memreset=1: the
+  // low-water marks (memLow) count from now.
+  extern volatile uint32_t nomad_ack_timeout_ms, nomad_req_timeouts, nomad_req_timeouts_mid, nomad_req_aborts_mid, nomad_req_resets_mid;
+  server.on("/bench/lwip", HTTP_ANY, [](AsyncWebServerRequest *r) {
+    auto iv = [&](const char *k) { return (long)r->getParam(k)->value().toInt(); };
+    if (r->hasParam("tail")) g_nomadTailMs = iv("tail");
+    if (r->hasParam("backlog")) g_listenBacklog = iv("backlog");
+    if (r->hasParam("pcbmax")) { long v = iv("pcbmax"); if (v >= 8 && v <= 64) nomad_tcp_pcb_cap = (uint32_t)v; }
+    if (r->hasParam("budget")) g_fillBudget = (uint32_t)iv("budget");
+    if (r->hasParam("dmares")) g_fillDmaReserve = (uint32_t)iv("dmares");
+    if (r->hasParam("gfloor")) g_gatedFloor = (uint32_t)iv("gfloor");
+    if (r->hasParam("sharemax")) g_fillShareMax = (uint32_t)iv("sharemax");
+    if (r->hasParam("acktime")) { long v = iv("acktime"); if (v >= 1000 && v <= 120000) nomad_ack_timeout_ms = (uint32_t)v; }
+    static long s_extmem = NOMAD_EXTMEM ? NOMAD_EXTMEM : CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL;
+    if (r->hasParam("extmem")) { long v = iv("extmem"); if (v >= 16 && v <= 65536) { s_extmem = v; heap_caps_malloc_extmem_enable((size_t)v); } }
+    if (r->hasParam("memreset")) { heap_caps_monitor_local_minimum_free_size_stop(); heap_caps_monitor_local_minimum_free_size_start(); }
+    r->send(200, "application/json", String("{\"tail\":") + g_nomadTailMs +
+            ",\"backlog\":" + g_listenBacklog + ",\"pcbmax\":" + nomad_tcp_pcb_cap +
+            ",\"budget\":" + g_fillBudget + ",\"sharemax\":" + g_fillShareMax + ",\"dmares\":" + g_fillDmaReserve + ",\"gfloor\":" + g_gatedFloor +
+            ",\"extmem\":" + s_extmem + ",\"acktime\":" + nomad_ack_timeout_ms + ",\"timeouts\":" + nomad_req_timeouts + ",\"timeoutsMid\":" + nomad_req_timeouts_mid +
+            ",\"abortsMid\":" + nomad_req_aborts_mid + ",\"resetsMid\":" + nomad_req_resets_mid + "}");
+  });
   server.on("/bench/stats", HTTP_GET, [](AsyncWebServerRequest *r) {
     if (r->hasParam("reset")) nomadFillStatsReset();
     r->send(200, "application/json", benchStatsJson());
@@ -1034,15 +1097,32 @@ static void nomadBenchRegister(AsyncWebServer &server) {
     TaskStatus_t *st = (TaskStatus_t *)heap_caps_malloc(cap * sizeof(TaskStatus_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!st) { r->send(503, "application/json", "{\"error\":\"no memory\"}"); return; }
     const UBaseType_t n = uxTaskGetSystemState(st, cap, NULL);
-    String j = "{\"uptimeMs\":" + String((unsigned long)millis()) + ",\"heap\":" + benchHeapJson() + ",\"tasks\":[";
+    String j = "{\"uptimeMs\":" + String((unsigned long)millis()) + ",\"nowUs\":" + String((unsigned long)esp_timer_get_time()) + ",\"heap\":" + benchHeapJson() + ",\"tasks\":[";
     for (UBaseType_t i = 0; i < n; i++) {
       if (i) j += ",";
       j += "{\"name\":\"" + String(st[i].pcTaskName) + "\",\"prio\":" + String((unsigned)st[i].uxCurrentPriority);
-      j += ",\"stackFree\":" + String((unsigned)st[i].usStackHighWaterMark) + "}";
+      j += ",\"stackFree\":" + String((unsigned)st[i].usStackHighWaterMark);
+      // run: CPU time in microseconds since boot (esp_timer); two reads give each task's share
+      j += ",\"run\":" + String((unsigned long)st[i].ulRunTimeCounter) + ",\"core\":" + String((int)st[i].xCoreID) + "}";
     }
     j += "]}";
     free(st);
     r->send(200, "application/json", j);
+  });
+  // The hotspot's transmit rate pinned (mcs=0..7, sgi=0|1) or back to rate control (mcs=-1), to
+  // see whether rate control is what holds a client back. Not kept over a restart.
+  server.on("/bench/rate", HTTP_ANY, [](AsyncWebServerRequest *r) {
+    const int mcs = r->hasParam("mcs") ? r->getParam("mcs")->value().toInt() : -2;
+    const bool sgi = r->hasParam("sgi") && r->getParam("sgi")->value().toInt();
+    esp_err_t e = ESP_OK;
+    if (mcs >= 0 && mcs <= 7) e = esp_wifi_internal_set_fix_rate(WIFI_IF_AP, true, (wifi_phy_rate_t)((sgi ? 0x18 : 0x10) + mcs));
+    else if (mcs == -1) e = esp_wifi_internal_set_fix_rate(WIFI_IF_AP, false, (wifi_phy_rate_t)0);
+    r->send(200, "application/json", String("{\"set\":\"") + esp_err_to_name(e) + "\",\"mcs\":" + mcs + ",\"sgi\":" + (sgi ? 1 : 0) + "}");
+  });
+  // The WiFi driver's own counters (buffers, rx/tx, hardware, diagnostics) to the serial console.
+  server.on("/bench/wstats", HTTP_GET, [](AsyncWebServerRequest *r) {
+    const esp_err_t e = esp_wifi_statis_dump(WIFI_STATIS_ALL);
+    r->send(200, "application/json", String("{\"dump\":\"") + esp_err_to_name(e) + "\",\"to\":\"serial\"}");
   });
   Serial.println("[Bench] /bench/* endpoints registered (NOMAD_BENCH build)");
 }

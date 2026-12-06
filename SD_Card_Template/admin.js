@@ -504,6 +504,8 @@ async function loadSettings(attempt = 0) {
     if (s.wifiPassword !== undefined && s.wifiPassword !== '__set__') {
       document.getElementById('wifi-password').value = s.wifiPassword;
     }
+    const chEl = document.getElementById('ap-channel');
+    if (chEl) chEl.value = String(s.apChannel !== undefined ? s.apChannel : 1);
 
     // brightness 0-100, clamp it (old settings files can still hold 230)
     if (s.brightness !== undefined) {
@@ -733,6 +735,8 @@ async function updateWiFiSettings() {
   const open = !wifiPassword;
   if (open && !confirm('Leave the password empty? Anyone nearby can join Nomad\'s WiFi.')) return;
   const body = { wifiSSID: ssid };
+  const chEl = document.getElementById('ap-channel');
+  if (chEl) body.apChannel = parseInt(chEl.value, 10) || 0;
   if (open) { body.wifiPassword = ''; body.wifiOpen = true; } else body.wifiPassword = wifiPassword;
   try {
     const res = await adminFetch('/settings', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1930,7 +1934,28 @@ const NomadUpdate = {
     return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
   },
 
+  // The card hashes at most 400 paths and 32 KB of them per request (NomadUpdate.h), and the
+  // published list is ~900 files, so it goes in batches: 300 paths, under 30,000 bytes each.
   async localHashes(paths) {
+    const batches = [];
+    let cur = [], bytes = 0;
+    for (const p of paths) {
+      if (cur.length && (cur.length >= 300 || bytes + p.length + 1 > 30000)) { batches.push(cur); cur = []; bytes = 0; }
+      cur.push(p); bytes += p.length + 1;
+    }
+    if (cur.length) batches.push(cur);
+    const files = {};
+    let before = 0;
+    for (const batch of batches) {
+      const got = await this.hashBatch(batch, before, paths.length);
+      if (!got) return null;
+      Object.assign(files, got);
+      before += batch.length;
+    }
+    return files;
+  },
+
+  async hashBatch(paths, before, total) {
     const r = await this.retry(() => adminFetch('/api/update/hash', { method: 'POST',
       headers: { 'Content-Type': 'text/plain' }, body: paths.join('\n') }));
     if (r.status === 401) { this.say('Sign in to check for updates'); return null; }
@@ -1943,9 +1968,9 @@ const NomadUpdate = {
         if (!p.ok) continue;
         j = await p.json();
       } catch (e) { continue; }
-      if (j.state === 'done') return j.files;
+      if (j.state === 'done') return j.files || {};
       if (j.state === 'error') break;
-      if (j.total) this.say(`Checking files… ${j.done} of ${j.total}`);
+      if (j.total) this.say(`Checking files… ${before + j.done} of ${total}`);
     }
     this.say("Couldn't check files");
     return null;
@@ -2193,7 +2218,7 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 /* Backup: settings to a file and back */
-const BACKUP_SETTINGS = ['wifiSSID', 'wifiPassword', 'rgbMode', 'rgbColor', 'brightness', 'autoGenerateMedia', 'flipScreen', 'screenQr', 'dlnaEnabled', 'dnsCatchAll'];
+const BACKUP_SETTINGS = ['wifiSSID', 'wifiPassword', 'apChannel', 'rgbMode', 'rgbColor', 'brightness', 'autoGenerateMedia', 'flipScreen', 'screenQr', 'dlnaEnabled', 'dnsCatchAll'];
 async function backupDownload() {
   const msg = document.getElementById('bk-msg');
   try {
@@ -2384,7 +2409,9 @@ const Firmware = {
     if (!d.signed) msg.textContent = "This build can only be updated over USB.";
     else if (!d.spare) msg.textContent = "Nomad has no spare firmware slot. Update it once over USB from nomadflash.";
     else if (d.state === 'failed') msg.textContent = d.error || 'The update stopped.';
+    else if (d.installing) msg.textContent = 'Updating interface files…';
     else if (d.state === 'idle' && d.error) msg.textContent = d.error;
+    else if (d.state === 'idle' && d.pack) msg.textContent = d.pack;
     else if (!busy && d.state !== 'ready') msg.textContent = '';
     const prog = this.el('fw-progress');
     prog.hidden = !busy;
@@ -2395,6 +2422,9 @@ const Firmware = {
         : d.state === 'pulling' && !d.total ? 'Asking nomadflash…'
         : `${d.state === 'pulling' ? 'Downloading' : 'Writing'} ${(d.written / 1e6).toFixed(1)} of ${(d.total / 1e6).toFixed(1)} MB`;
     }
+    // the files this page runs on may have just changed
+    const reload = this.el('fw-reload');
+    if (reload) reload.hidden = !(d.state === 'idle' && d.pack && !d.installing);
     const ready = this.el('fw-ready');
     ready.hidden = d.state !== 'ready';
     if (d.ready) this.el('fw-ready-text').textContent = `${d.ready.version} for ${d.ready.board} is checked and ready.`;
@@ -2476,7 +2506,7 @@ const WifiQR = {
   which: 'wifi', ssid: '', pass: '',
   async load() {
     if (window.NomadQR) return;
-    await new Promise((res, rej) => { const s = document.createElement('script'); s.src = '/assets/nomad-qr.js?v=1'; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+    await new Promise((res, rej) => { const s = document.createElement('script'); s.src = '/assets/nomad-qr.js?v=3d5ce002b6'; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
   },
   draw() {
     const page = location.origin + '/';

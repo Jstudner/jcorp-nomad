@@ -84,13 +84,43 @@ static inline void nomadFillNote(size_t maxLen, const uint8_t *buffer, uint64_t 
 #include "lwip/tcpip.h"
 #include "lwip/tcp.h"
 #include "src/AsyncWebServer/ESPAsyncWebServer.h"   // carried here, with Nomad's limits (src/AsyncWebServer/README.md)
-static inline void nomadRaiseSndBuf(AsyncWebServerRequest *request, uint32_t bytes) {
-  if (!bytes || !request || !request->client()) return;
-  tcp_pcb *pcb = request->client()->pcb();
-  if (!pcb) return;
+// Every pcb change runs on lwIP's side. The S3 core has the core lock and checks it (a call
+// without it aborts the board); the P4 core has no lock at all, so LOCK_TCPIP_CORE is empty
+// there and the only safe route is a call on lwIP's thread. The pcb is re-read there:
+// lwIP's thread clears it when the connection dies (AsyncTCP tcp_error), so it is never
+// used after free (review, 2026-12-02).
+#include "lwip/priv/tcpip_priv.h"   // tcpip_api_call
+struct NomadPcbCall {
+  struct tcpip_api_call_data call;   // first member
+  AsyncClient *client;
+  uint32_t raise, cap;               // snd_buf floor / ceiling, 0 = leave it
+  uint8_t prio;                      // 0 = leave it
+};
+static err_t nomadPcbCallFn(struct tcpip_api_call_data *d) {
+  NomadPcbCall *m = (NomadPcbCall *)d;
+  tcp_pcb *pcb = m->client->pcb();
+  if (!pcb) return ERR_CLSD;
+  if (pcb->snd_queuelen == 0) {
+    if (m->raise && pcb->snd_buf < m->raise) pcb->snd_buf = (tcpwnd_size_t)m->raise;
+    if (m->cap && pcb->snd_buf > m->cap) pcb->snd_buf = (tcpwnd_size_t)m->cap;
+  }
+  if (m->prio) tcp_setprio(pcb, m->prio);
+  return ERR_OK;
+}
+static inline void nomadPcbSet(AsyncWebServerRequest *request, uint32_t raise, uint32_t cap, uint8_t prio) {
+  if ((!raise && !cap && !prio) || !request || !request->client()) return;
+  NomadPcbCall m = {};
+  m.client = request->client(); m.raise = raise; m.cap = cap; m.prio = prio;
+#if LWIP_TCPIP_CORE_LOCKING
   LOCK_TCPIP_CORE();
-  if (pcb->snd_queuelen == 0 && pcb->snd_buf < bytes) pcb->snd_buf = (tcpwnd_size_t)bytes;
+  nomadPcbCallFn(&m.call);
   UNLOCK_TCPIP_CORE();
+#else
+  tcpip_api_call(nomadPcbCallFn, &m.call);
+#endif
+}
+static inline void nomadRaiseSndBuf(AsyncWebServerRequest *request, uint32_t bytes) {
+  nomadPcbSet(request, bytes, 0, 0);
 }
 
 struct NomadReadAheadCache {
